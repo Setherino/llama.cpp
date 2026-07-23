@@ -82,3 +82,107 @@ void ggml_cuda_out_prod(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
         }
     }
 }
+
+// ggml_cuda_out_prod_id
+//
+// dst[k,m,i] = sum over (e,t) with ids[e,t]==i of a[k, e%r, t] * grad[m, e, t]
+//   a    (src0) -> [cols, r (n_used or 1), n_tokens]
+//   grad (src1) -> [rows, n_used,          n_tokens]
+//   ids  (src2) -> [n_used, n_tokens] (i32)
+//   dst         -> [cols, rows, n_expert]
+//
+// One thread owns one output element (k,m,i) and reduces over all routed slots,
+// so writes never collide and no atomics are needed.
+static __global__ void out_prod_id_f32(
+        const float * __restrict__ a,
+        const float * __restrict__ grad,
+        const int32_t * __restrict__ ids,
+        float * __restrict__ dst,
+        const int cols, const int rows, const int nexp,
+        const int r, const int nused, const int ntok,
+        const int64_t a_s1,  const int64_t a_s2,
+        const int64_t g_s1,  const int64_t g_s2,
+        const int64_t id_s0, const int64_t id_s1,
+        const int64_t d_s1,  const int64_t d_s2) {
+
+    const int k = blockIdx.x * blockDim.x + threadIdx.x; // cols
+    const int m = blockIdx.y * blockDim.y + threadIdx.y; // rows
+    const int i = blockIdx.z;                            // expert
+
+    if (k >= cols || m >= rows || i >= nexp) {
+        return;
+    }
+
+    float acc = 0.0f;
+    for (int t = 0; t < ntok; ++t) {
+        const int32_t * ids_t = ids + (int64_t) t * id_s1;
+        const float   * a_t   = a   + (int64_t) t * a_s2 + k;
+        const float   * g_t   = grad + (int64_t) t * g_s2 + m;
+        for (int e = 0; e < nused; ++e) {
+            if (ids_t[(int64_t) e * id_s0] == i) {
+                acc += a_t[(int64_t) (e % r) * a_s1] * g_t[(int64_t) e * g_s1];
+            }
+        }
+    }
+
+    dst[(int64_t) k + (int64_t) m * d_s1 + (int64_t) i * d_s2] = acc;
+}
+
+void ggml_cuda_out_prod_id(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
+    const ggml_tensor * src0 = dst->src[0]; // a    (routed input)
+    const ggml_tensor * src1 = dst->src[1]; // grad (of forward output)
+    const ggml_tensor * ids  = dst->src[2];
+
+    GGML_TENSOR_BINARY_OP_LOCALS
+
+    GGML_ASSERT(src0->type == GGML_TYPE_F32);
+    GGML_ASSERT(src1->type == GGML_TYPE_F32);
+    GGML_ASSERT(ids->type  == GGML_TYPE_I32);
+    GGML_ASSERT(dst->type  == GGML_TYPE_F32);
+
+    GGML_ASSERT(ne0 == ne00);          // dst cols == a cols
+    GGML_ASSERT(ne1 == ne10);          // dst rows == grad rows
+    GGML_ASSERT(ne3 == 1);
+    GGML_ASSERT(ne02 == ne12);         // same tokens
+    GGML_ASSERT(nb00 == sizeof(float));
+    GGML_ASSERT(nb10 == sizeof(float));
+    GGML_ASSERT(nb0  == sizeof(float));
+
+    const int cols  = ne0;
+    const int rows  = ne1;
+    const int nexp  = ne2;
+    const int r     = ne01;   // a broadcast dim (n_used or 1)
+    const int nused = ne11;   // grad used-expert dim
+    const int ntok  = ne12;
+
+    GGML_ASSERT(nused % r == 0);
+
+    const float   * a_d   = (const float   *) src0->data;
+    const float   * g_d   = (const float   *) src1->data;
+    const int32_t * ids_d = (const int32_t *) ids->data;
+    float         * dst_d = (float         *) dst->data;
+
+    cudaStream_t stream = ctx.stream();
+
+    // element strides
+    const int64_t a_s1  = nb01 / sizeof(float);
+    const int64_t a_s2  = nb02 / sizeof(float);
+    const int64_t g_s1  = nb11 / sizeof(float);
+    const int64_t g_s2  = nb12 / sizeof(float);
+    const int64_t id_s0 = ids->nb[0] / sizeof(int32_t);
+    const int64_t id_s1 = ids->nb[1] / sizeof(int32_t);
+    const int64_t d_s1  = nb1 / sizeof(float);
+    const int64_t d_s2  = nb2 / sizeof(float);
+
+    const dim3 block(32, 8, 1);
+    const dim3 grid((cols + block.x - 1) / block.x,
+                    (rows + block.y - 1) / block.y,
+                    nexp);
+
+    // dst is fully written by the kernel (one thread per element), no pre-zero needed.
+    out_prod_id_f32<<<grid, block, 0, stream>>>(
+        a_d, g_d, ids_d, dst_d,
+        cols, rows, nexp, r, nused, ntok,
+        a_s1, a_s2, g_s1, g_s2, id_s0, id_s1, d_s1, d_s2);
+    CUDA_CHECK(cudaGetLastError());
+}

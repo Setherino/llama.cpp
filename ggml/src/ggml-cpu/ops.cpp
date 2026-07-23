@@ -4457,6 +4457,93 @@ void ggml_compute_forward_out_prod(
     }
 }
 
+// ggml_compute_forward_out_prod_id
+
+static void ggml_compute_forward_out_prod_id_f32(
+        const ggml_compute_params * params,
+              ggml_tensor * dst) {
+
+    const ggml_tensor * src0 = dst->src[0]; // a:   routed input [cols, r,     n_tokens]
+    const ggml_tensor * src1 = dst->src[1]; // b:   grad          [rows, n_used, n_tokens]
+    const ggml_tensor * ids  = dst->src[2]; // ids               [n_used, n_tokens] (i32)
+
+    GGML_TENSOR_BINARY_OP_LOCALS
+
+    GGML_ASSERT(dst->type  == GGML_TYPE_F32);
+    GGML_ASSERT(src0->type == GGML_TYPE_F32);
+    GGML_ASSERT(src1->type == GGML_TYPE_F32);
+    GGML_ASSERT(ids->type  == GGML_TYPE_I32);
+
+    const int ith = params->ith;
+    const int nth = params->nth;
+
+    const int64_t cols  = ne0;    // dst ne0 == a cols
+    const int64_t rows  = ne1;    // dst ne1 == grad rows
+    const int64_t nexp  = ne2;    // dst ne2 == n_expert
+    const int64_t r     = ne01;   // a broadcast dim (n_used or 1)
+    const int64_t nused = ne11;   // grad used-expert dim
+    const int64_t ntok  = ne12;   // number of tokens
+
+    GGML_ASSERT(cols == ne00);            // a cols
+    GGML_ASSERT(rows == ne10);            // grad rows
+    GGML_ASSERT(ne3  == 1);
+    GGML_ASSERT(ne02 == ntok);            // a tokens == grad tokens
+    GGML_ASSERT(nb00 == sizeof(float));   // a not transposed
+    GGML_ASSERT(nb10 == sizeof(float));   // grad not transposed
+    GGML_ASSERT(nb0  == sizeof(float));   // dst not transposed
+    GGML_ASSERT(nused % r == 0);          // a broadcasts over used slots
+
+    // dst[:,:,:] = 0
+    if (ith == 0) {
+        ggml_vec_set_f32(ne0*ne1*ne2*ne3, (float *) dst->data, 0);
+    }
+    ggml_barrier(params->threadpool);
+
+    // Accumulate outer products into per-expert bins selected by ids:
+    //   dst[:,m,i] += a[:,e%r,t] * grad[m,e,t]  for all (e,t) with ids[e,t]==i
+    // Parallelize over experts so each thread owns disjoint output bins (no write race).
+    const int64_t de  = (nexp + nth - 1)/nth;
+    const int64_t ie0 = de*ith;
+    const int64_t ie1 = MIN(ie0 + de, nexp);
+
+    if (ie0 >= ie1) {
+        return;
+    }
+
+    for (int64_t t = 0; t < ntok; ++t) {
+        for (int64_t e = 0; e < nused; ++e) {
+            const int32_t i = *(const int32_t *)((const char *) ids->data + e*ids->nb[0] + t*ids->nb[1]);
+            if (i < ie0 || i >= ie1) {
+                continue;
+            }
+            const float * a_col = (const float *)((const char *) src0->data + (e % r)*nb01 + t*nb02);
+            const float * g_col = (const float *)((const char *) src1->data +  e     *nb11 + t*nb12);
+            for (int64_t m = 0; m < rows; ++m) {
+                float * d = (float *)((char *) dst->data + m*nb1 + i*nb2);
+                ggml_vec_mad_f32(cols, d, a_col, g_col[m]);
+            }
+        }
+    }
+}
+
+void ggml_compute_forward_out_prod_id(
+        const ggml_compute_params * params,
+        ggml_tensor * dst) {
+
+    const ggml_tensor * src0 = dst->src[0];
+
+    switch (src0->type) {
+        case GGML_TYPE_F32:
+            {
+                ggml_compute_forward_out_prod_id_f32(params, dst);
+            } break;
+        default:
+            {
+                GGML_ABORT("fatal error");
+            }
+    }
+}
+
 // ggml_compute_forward_scale
 
 static void ggml_compute_forward_scale_f32(

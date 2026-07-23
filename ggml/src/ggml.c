@@ -1004,6 +1004,7 @@ static const char * GGML_OP_NAME[GGML_OP_COUNT] = {
     "MUL_MAT",
     "MUL_MAT_ID",
     "OUT_PROD",
+    "OUT_PROD_ID",
 
     "SCALE",
     "SET",
@@ -1078,7 +1079,7 @@ static const char * GGML_OP_NAME[GGML_OP_COUNT] = {
     "GLU",
 };
 
-static_assert(GGML_OP_COUNT == 97, "GGML_OP_COUNT != 97");
+static_assert(GGML_OP_COUNT == 98, "GGML_OP_COUNT != 98");
 
 static const char * GGML_OP_SYMBOL[GGML_OP_COUNT] = {
     "none",
@@ -1115,6 +1116,7 @@ static const char * GGML_OP_SYMBOL[GGML_OP_COUNT] = {
     "X*Y",
     "X[i]*Y",
     "X*Y",
+    "X[i]#Y",
 
     "x*v",
     "y-\\>view(x)",
@@ -1189,7 +1191,7 @@ static const char * GGML_OP_SYMBOL[GGML_OP_COUNT] = {
     "glu(x)",
 };
 
-static_assert(GGML_OP_COUNT == 97, "GGML_OP_COUNT != 97");
+static_assert(GGML_OP_COUNT == 98, "GGML_OP_COUNT != 98");
 
 static_assert(GGML_OP_POOL_COUNT == 2, "GGML_OP_POOL_COUNT != 2");
 
@@ -3337,6 +3339,37 @@ struct ggml_tensor * ggml_out_prod(
     result->op     = GGML_OP_OUT_PROD;
     result->src[0] = a;
     result->src[1] = b;
+
+    return result;
+}
+
+// ggml_out_prod_id
+
+struct ggml_tensor * ggml_out_prod_id(
+        struct ggml_context * ctx,
+        struct ggml_tensor  * a,     // [cols, n_expert_used or 1, n_tokens] (routed input)
+        struct ggml_tensor  * b,     // [rows, n_expert_used,       n_tokens] (grad of output)
+        struct ggml_tensor  * ids,   // [n_expert_used, n_tokens] (i32)
+        int64_t               n_expert) {
+    GGML_ASSERT(!ggml_is_transposed(a));
+    GGML_ASSERT(!ggml_is_transposed(b));
+    GGML_ASSERT(ids->type == GGML_TYPE_I32);
+    GGML_ASSERT(a->ne[3] == 1 && b->ne[3] == 1);       // a, b are 3d
+    GGML_ASSERT(ids->ne[2] == 1 && ids->ne[3] == 1);   // ids is 2d
+    GGML_ASSERT(a->ne[2] == b->ne[2]);                 // same number of tokens
+    GGML_ASSERT(ids->ne[1] == b->ne[2]);               // one expert list per token
+    GGML_ASSERT(ids->ne[0] == b->ne[1]);               // one expert per used slot
+    GGML_ASSERT(ids->ne[0] % a->ne[1] == 0);           // a can broadcast over used slots
+    GGML_ASSERT(n_expert > 0);
+
+    // result[:,:,i] = sum_{e,t : ids[e,t]==i} outer(a[:,e%r,t], b[:,e,t])
+    const int64_t ne[4] = { a->ne[0], b->ne[0], n_expert, 1 };
+    struct ggml_tensor * result = ggml_new_tensor(ctx, GGML_TYPE_F32, 4, ne);
+
+    result->op     = GGML_OP_OUT_PROD_ID;
+    result->src[0] = a;
+    result->src[1] = b;
+    result->src[2] = ids;
 
     return result;
 }
@@ -6607,6 +6640,30 @@ static void ggml_compute_backward(
                             src0,               // [n,m,q1,r1]
                             ggml_transpose(ctx, // [p,m,qq,rr]
                                 grad)));        // [m,p,qq,rr]
+            }
+        } break;
+        case GGML_OP_MUL_MAT_ID: {
+            // forward:  c[:,e,t] = as[:,:,i]^T @ b[:,e%r,t],  i = ids[e,t]
+            //   as (src0) -> [cols, rows,        n_expert]
+            //   b  (src1) -> [cols, n_used or 1, n_tokens]
+            //   ids(src2) -> [n_used, n_tokens]
+            //   c         -> [rows, n_used, n_tokens]
+            struct ggml_tensor * ids = src2;
+            if (src1_needs_grads) {
+                // db[:,e,t] = as[:,:,i] @ grad[:,e,t]  -> a routed matmul with the
+                // per-expert matrices used in transposed orientation.
+                struct ggml_tensor * as_t = ggml_cont(ctx, ggml_transpose(ctx, src0)); // [rows, cols, n_expert]
+                struct ggml_tensor * db   = ggml_mul_mat_id(ctx, as_t, grad, ids);      // [cols, n_used, n_tokens]
+                if (!ggml_are_same_shape(db, src1)) {
+                    // b was broadcast over the used-expert dim -> sum the gradient back down
+                    db = ggml_repeat_back(ctx, db, src1);
+                }
+                ggml_add_or_set(ctx, cgraph, isrc1, db);
+            }
+            if (src0_needs_grads) {
+                // das[:,:,i] = sum_{e,t : ids[e,t]==i} outer(b[:,e%r,t], grad[:,e,t])
+                ggml_add_or_set(ctx, cgraph, isrc0,
+                    ggml_out_prod_id(ctx, src1, grad, ids, src0->ne[2]));               // [cols, rows, n_expert]
             }
         } break;
         case GGML_OP_SCALE: {

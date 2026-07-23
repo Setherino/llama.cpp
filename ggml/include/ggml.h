@@ -511,6 +511,7 @@ extern "C" {
         GGML_OP_MUL_MAT,
         GGML_OP_MUL_MAT_ID,
         GGML_OP_OUT_PROD,
+        GGML_OP_OUT_PROD_ID,
 
         GGML_OP_SCALE,
         GGML_OP_SET,
@@ -1445,6 +1446,21 @@ extern "C" {
             struct ggml_context * ctx,
             struct ggml_tensor  * a,
             struct ggml_tensor  * b);
+
+    // expert-grouped outer product: the gradient of ggml_mul_mat_id w.r.t. its
+    // expert weights `as`. Accumulates outer products of routed columns into the
+    // per-expert bins selected by `ids`.
+    //   a   -> [cols,        n_expert_used (or 1, broadcast), n_tokens]  (routed input `b` from the forward op)
+    //   b   -> [rows,        n_expert_used,                   n_tokens]  (gradient of the forward output)
+    //   ids -> [n_expert_used, n_tokens] (i32)
+    //   result -> [cols, rows, n_expert]
+    //   result[:,:,i] = sum over (e,t) with ids[e,t]==i of outer(a[:,e%r,t], b[:,e,t])
+    GGML_API struct ggml_tensor * ggml_out_prod_id(
+            struct ggml_context * ctx,
+            struct ggml_tensor  * a,
+            struct ggml_tensor  * b,
+            struct ggml_tensor  * ids,
+            int64_t               n_expert);
 
     //
     // operations on tensors without backpropagation

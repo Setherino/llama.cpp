@@ -4217,10 +4217,42 @@ struct test_mul_mat_id : public test_case {
             GGML_ASSERT(n_used <= n_mats);
         }
 
+    int64_t grad_nmax() override {
+        return 20000;
+    }
+
+    bool grad_precise() override {
+        // routed matmul gradients are bilinear; use the 4-point stencil so the
+        // finite-difference reference isn't limited by F32 roundoff
+        return true;
+    }
+
+    float grad_eps() override {
+        // loss = sum(mul_mat_id(...)) is exactly linear in each param set, so a
+        // large finite-difference step has no truncation error and maximizes the
+        // signal-to-roundoff ratio of the numeric reference (default 0.1 is too
+        // small vs the summed-loss magnitude on these toy shapes -> flaky).
+        return 1.0f;
+    }
+
+    double max_maa_err() override {
+        // analytic gradient is exact (verified: out_prod_id CPU-vs-backend parity,
+        // and the db path reuses proven ops). Small headroom for residual F32
+        // finite-difference roundoff, still far below any real-error magnitude.
+        return 5e-4;
+    }
+
     ggml_tensor * build_graph(ggml_context * ctx) override {
         // C^T = A * B^T: (k, m) * (k, n) => (m, n)
+        // MUL_MAT_ID has a backward pass only when both the expert weights and the
+        // routed input are F32 (the db path transposes `as`, the das path is F32-only).
+        const bool grad_supported = (type_a == GGML_TYPE_F32 && type_b == GGML_TYPE_F32);
+
         ggml_tensor * as = ggml_new_tensor_3d(ctx, type_a, k, m, n_mats);
         ggml_set_name(as, "as");
+        if (grad_supported) {
+            ggml_set_param(as);
+        }
 
         ggml_tensor * ids = ggml_new_tensor_2d(ctx, GGML_TYPE_I32, n_mats, n);
         ggml_set_name(ids, "ids");
@@ -4231,6 +4263,9 @@ struct test_mul_mat_id : public test_case {
 
         ggml_tensor * b = ggml_new_tensor_3d(ctx, type_b, k, this->b ? 1 : n_used, n);
         ggml_set_name(b, "b");
+        if (grad_supported) {
+            ggml_set_param(b);
+        }
 
         ggml_tensor * out = ggml_mul_mat_id(ctx, as, b, ids);
         ggml_set_name(out, "out");
@@ -4367,6 +4402,54 @@ struct test_out_prod : public test_case {
         ggml_set_name(out, "out");
 
         return out;
+    }
+};
+
+// GGML_OP_OUT_PROD_ID (gradient of mul_mat_id w.r.t. expert weights; CPU-vs-backend parity)
+struct test_out_prod_id : public test_case {
+    const int n_mats;    // n_expert
+    const int n_used;    // n_expert_used
+    const bool bcast_a;  // broadcast routed input over used slots (a->ne[1] == 1)
+    const int64_t cols;
+    const int64_t rows;
+    const int64_t n_tokens;
+
+    std::string vars() override {
+        return VARS_TO_STR6(n_mats, n_used, bcast_a, cols, rows, n_tokens);
+    }
+
+    double max_nmse_err() override {
+        return 5e-4;
+    }
+
+    test_out_prod_id(int n_mats = 4, int n_used = 2, bool bcast_a = false,
+            int64_t cols = 16, int64_t rows = 16, int64_t n_tokens = 3)
+        : n_mats(n_mats), n_used(n_used), bcast_a(bcast_a), cols(cols), rows(rows), n_tokens(n_tokens) {
+            GGML_ASSERT(n_used <= n_mats);
+        }
+
+    ggml_tensor * build_graph(ggml_context * ctx) override {
+        ggml_tensor * a = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, cols, bcast_a ? 1 : n_used, n_tokens);
+        ggml_set_name(a, "a");
+
+        ggml_tensor * grad = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, rows, n_used, n_tokens);
+        ggml_set_name(grad, "grad");
+
+        ggml_tensor * ids = ggml_new_tensor_2d(ctx, GGML_TYPE_I32, n_mats, n_tokens);
+        ggml_set_name(ids, "ids");
+        if (n_used != n_mats) {
+            ids = ggml_view_2d(ctx, ids, n_used, n_tokens, ids->nb[1], 0);
+            ggml_set_name(ids, "view_of_ids");
+        }
+
+        ggml_tensor * out = ggml_out_prod_id(ctx, a, grad, ids, n_mats);
+        ggml_set_name(out, "out");
+
+        return out;
+    }
+
+    void initialize_tensors(ggml_context * ctx) override {
+        init_mul_mat_id_tensors(ctx, n_mats);
     }
 };
 
@@ -8395,6 +8478,23 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
     test_cases.emplace_back(new test_mul_mat(GGML_TYPE_Q8_0, GGML_TYPE_F32, 8192, 1, 5120, {128, 1}, {1, 1}));
     test_cases.emplace_back(new test_mul_mat(GGML_TYPE_Q8_0, GGML_TYPE_F32, 8192, 512, 5120, {128, 1}, {1, 1}));
 #endif
+
+    // MUL_MAT_ID backward (MoE routed matmul) gradient checks - small F32 shapes.
+    // (type_a, type_b, n_mats/experts, n_used/topk, broadcast_b, m/rows, n/tokens, k/cols)
+    test_cases.emplace_back(new test_mul_mat_id(GGML_TYPE_F32, GGML_TYPE_F32, 4, 2, false, 16, 3,  16)); // 4 experts, top-2, d=16
+    test_cases.emplace_back(new test_mul_mat_id(GGML_TYPE_F32, GGML_TYPE_F32, 4, 4, false, 16, 3,  16)); // all experts used
+    test_cases.emplace_back(new test_mul_mat_id(GGML_TYPE_F32, GGML_TYPE_F32, 4, 2, true,  16, 3,  16)); // broadcast routed input b
+    test_cases.emplace_back(new test_mul_mat_id(GGML_TYPE_F32, GGML_TYPE_F32, 8, 2, false, 12, 5,  10)); // different shape
+    test_cases.emplace_back(new test_mul_mat_id(GGML_TYPE_F32, GGML_TYPE_F32, 6, 3, false,  8, 7,  14)); // top-3, more tokens
+
+    // OUT_PROD_ID (as-gradient of mul_mat_id) - CPU vs backend parity in forward test mode.
+    // (n_mats, n_used, bcast_a, cols, rows, n_tokens)
+    test_cases.emplace_back(new test_out_prod_id(4, 2, false, 16, 16, 3));
+    test_cases.emplace_back(new test_out_prod_id(4, 4, false, 16, 16, 3));  // all experts used
+    test_cases.emplace_back(new test_out_prod_id(4, 2, true,  16, 16, 3));  // broadcast routed input
+    test_cases.emplace_back(new test_out_prod_id(8, 2, false, 12, 20, 5));  // rectangular
+    test_cases.emplace_back(new test_out_prod_id(6, 3, false, 32, 8,  7));  // top-3
+    test_cases.emplace_back(new test_out_prod_id(32, 4, false, 64, 16, 11)); // more experts/tokens
 
     for (ggml_type type_a : all_types) {
         for (int i = 1; i < 10; ++i) {
