@@ -673,6 +673,9 @@ extern "C" {
     // NOTE: loaded adapters that are not manually freed will be freed when the associated model is deleted
     LLAMA_API void llama_adapter_lora_free(struct llama_adapter_lora * adapter);
 
+    // Save a LoRA adapter (e.g. after training) to a GGUF file that can be reloaded with --lora
+    LLAMA_API bool llama_adapter_lora_save(const struct llama_adapter_lora * adapter, const char * path);
+
     // Get the invocation tokens if the current lora is an alora
     LLAMA_API uint64_t            llama_adapter_get_alora_n_invocation_tokens(const struct llama_adapter_lora * adapter);
     LLAMA_API const llama_token * llama_adapter_get_alora_invocation_tokens  (const struct llama_adapter_lora * adapter);

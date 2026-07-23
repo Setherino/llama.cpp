@@ -1,6 +1,7 @@
 #include "llama-context.h"
 
 #include "ggml.h"
+#include "llama-adapter.h"
 #include "llama-arch.h"
 #include "llama-graph.h"
 #include "llama-impl.h"
@@ -3279,6 +3280,22 @@ void llama_context::opt_init(struct llama_model * model, struct llama_opt_params
     for (struct llama_layer & layer : model->layers) {
         for (size_t i = 0; i < sizeof(layer)/sizeof(struct ggml_tensor *); ++i) {
             llama_set_param(reinterpret_cast<struct ggml_tensor **>(&layer)[i], param_filter, param_filter_ud);
+        }
+    }
+
+    // Also expose the tensors of any applied LoRA adapters to the optimizer. This
+    // enables LoRA fine-tuning off a frozen base: use a param_filter that accepts
+    // only the ".lora_a"/".lora_b" tensors so the base weights above stay frozen
+    // while gradients flow into the low-rank adapter factors (incl. MoE experts
+    // via GGML_OP_MUL_MAT_ID's backward).
+    for (auto & it : *loras) {
+        llama_adapter_lora * adapter = it.first;
+        if (!adapter) {
+            continue;
+        }
+        for (auto & aw : adapter->ab_map) {
+            llama_set_param(aw.second.a, param_filter, param_filter_ud);
+            llama_set_param(aw.second.b, param_filter, param_filter_ud);
         }
     }
 }

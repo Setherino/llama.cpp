@@ -4,7 +4,11 @@
 #include "llama-mmap.h"
 #include "llama-model.h"
 
+#include "ggml-backend.h"
+#include "gguf.h"
+
 #include <map>
+#include <vector>
 #include <cassert>
 #include <sstream>
 #include <stdexcept>
@@ -430,6 +434,50 @@ llama_adapter_lora * llama_adapter_lora_init(llama_model * model, const char * p
     }
 
     return nullptr;
+}
+
+bool llama_adapter_lora_save(const llama_adapter_lora * adapter, const char * path) {
+    if (!adapter) {
+        return false;
+    }
+
+    gguf_context * gctx = gguf_init_empty();
+
+    // metadata required to reload the adapter
+    const auto arch_it = adapter->gguf_kv.find("general.architecture");
+    gguf_set_val_str(gctx, "general.architecture", arch_it != adapter->gguf_kv.end() ? arch_it->second.c_str() : "unknown");
+    gguf_set_val_str(gctx, "general.type",  "adapter");
+    gguf_set_val_str(gctx, "adapter.type",  "lora");
+    gguf_set_val_f32(gctx, "adapter.lora.alpha", adapter->alpha);
+
+    // adapter tensors may live in a non-CPU buffer; copy them to host so gguf can read ->data
+    size_t mem = 0;
+    for (const auto & it : adapter->ab_map) {
+        mem += ggml_nbytes(it.second.a) + ggml_nbytes(it.second.b);
+    }
+    mem += 2 * adapter->ab_map.size() * ggml_tensor_overhead() + (1u << 20);
+
+    ggml_init_params ip = { /*.mem_size=*/ mem, /*.mem_buffer=*/ nullptr, /*.no_alloc=*/ false };
+    ggml_context * cpu_ctx = ggml_init(ip);
+
+    for (const auto & it : adapter->ab_map) {
+        ggml_tensor * src_a = it.second.a;
+        ggml_tensor * src_b = it.second.b;
+        ggml_tensor * ha = ggml_dup_tensor(cpu_ctx, src_a);
+        ggml_tensor * hb = ggml_dup_tensor(cpu_ctx, src_b);
+        ggml_set_name(ha, src_a->name);
+        ggml_set_name(hb, src_b->name);
+        ggml_backend_tensor_get(src_a, ha->data, 0, ggml_nbytes(src_a));
+        ggml_backend_tensor_get(src_b, hb->data, 0, ggml_nbytes(src_b));
+        gguf_add_tensor(gctx, ha);
+        gguf_add_tensor(gctx, hb);
+    }
+
+    const bool ok = gguf_write_to_file(gctx, path, false);
+
+    ggml_free(cpu_ctx);
+    gguf_free(gctx);
+    return ok;
 }
 
 int32_t llama_adapter_meta_val_str(const llama_adapter_lora * adapter, const char * key, char * buf, size_t buf_size) {
