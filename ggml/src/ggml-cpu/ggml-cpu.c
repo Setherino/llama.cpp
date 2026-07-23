@@ -1832,6 +1832,10 @@ static void ggml_compute_forward(struct ggml_compute_params * params, struct ggm
             {
                 ggml_compute_forward_mul_mat_id(params, tensor);
             } break;
+        case GGML_OP_MUL_MAT_ID_BACK:
+            {
+                ggml_compute_forward_mul_mat_id_back(params, tensor);
+            } break;
         case GGML_OP_OUT_PROD:
             {
                 ggml_compute_forward_out_prod(params, tensor);
@@ -2305,6 +2309,7 @@ static int ggml_get_n_tasks(struct ggml_tensor * node, int n_threads) {
         case GGML_OP_CONCAT:
         case GGML_OP_MUL_MAT:
         case GGML_OP_MUL_MAT_ID:
+        case GGML_OP_MUL_MAT_ID_BACK:
         case GGML_OP_OUT_PROD:
         case GGML_OP_OUT_PROD_ID:
             {
@@ -2852,6 +2857,13 @@ struct ggml_cplan ggml_graph_plan(
                     {
                         if (ggml_is_quantized(node->src[0]->type)) {
                             cur = ggml_type_size(GGML_TYPE_F32) * node->src[0]->ne[0] * n_tasks;
+                        }
+                    } break;
+                case GGML_OP_MUL_MAT_ID_BACK:
+                    {
+                        // per-thread scratch to dequantize one expert row on the fly
+                        if (ggml_is_quantized(node->src[0]->type)) {
+                            cur = ggml_type_size(GGML_TYPE_F32) * (node->src[0]->ne[0] + CACHE_LINE_SIZE_F32) * n_tasks;
                         }
                     } break;
                 case GGML_OP_SOFT_MAX:

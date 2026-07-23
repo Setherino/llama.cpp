@@ -4544,6 +4544,87 @@ void ggml_compute_forward_out_prod_id(
     }
 }
 
+// ggml_compute_forward_mul_mat_id_back
+//
+// Gradient of ggml_mul_mat_id w.r.t. its routed input `b`:
+//   db[:,e,t] = as[:,:,i] @ grad[:,e,t],  i = ids[e,t]  (contract over expert rows)
+// The expert weight `as` (src0) may be quantized; each expert row is dequantized
+// on the fly into a small per-thread cache buffer and consumed immediately, so no
+// full-precision copy of the weight is ever materialized (bandwidth-cheap).
+void ggml_compute_forward_mul_mat_id_back(
+        const ggml_compute_params * params,
+              ggml_tensor * dst) {
+
+    const ggml_tensor * src0 = dst->src[0]; // as   [cols, rows, n_expert] (maybe quantized)
+    const ggml_tensor * src1 = dst->src[1]; // grad [rows, n_used, n_tokens] (f32)
+    const ggml_tensor * ids  = dst->src[2]; // ids  [n_used, n_tokens] (i32)
+
+    GGML_TENSOR_BINARY_OP_LOCALS
+
+    const enum ggml_type type = src0->type;
+    ggml_to_float_t const to_float = ggml_get_type_traits(type)->to_float;
+
+    const int ith = params->ith;
+    const int nth = params->nth;
+
+    const int64_t cols  = ne00;   // as ne0 (quantized dim)
+    const int64_t rows  = ne01;   // as ne1 (contraction dim)
+    const int64_t nused = ne11;   // grad ne1
+    const int64_t ntok  = ne12;   // grad ne2
+
+    GGML_ASSERT(dst->type  == GGML_TYPE_F32);
+    GGML_ASSERT(src1->type == GGML_TYPE_F32);
+    GGML_ASSERT(ids->type  == GGML_TYPE_I32);
+    GGML_ASSERT(ne0  == cols);
+    GGML_ASSERT(ne1  == nused);
+    GGML_ASSERT(ne2  == ntok);
+    GGML_ASSERT(ne10 == rows);                  // grad rows == as rows
+    GGML_ASSERT(nb00 == ggml_type_size(type));  // as rows are contiguous
+    GGML_ASSERT(nb0  == sizeof(float));
+    GGML_ASSERT(type == GGML_TYPE_F32 || to_float != NULL);
+
+    // db[:,:,:] = 0
+    if (ith == 0) {
+        ggml_vec_set_f32(ne0*ne1*ne2*ne3, (float *) dst->data, 0);
+    }
+    ggml_barrier(params->threadpool);
+
+    const bool is_f32 = (type == GGML_TYPE_F32);
+    float * const wdata = (float *) params->wdata + (cols + CACHE_LINE_SIZE_F32) * ith;
+
+    // parallelize over the (e,t) output slots; each thread writes distinct db columns
+    const int64_t nslots = nused * ntok;
+    const int64_t dr = (nslots + nth - 1) / nth;
+    const int64_t is0 = dr * ith;
+    const int64_t is1 = MIN(is0 + dr, nslots);
+
+    for (int64_t s = is0; s < is1; ++s) {
+        const int64_t e = s % nused;
+        const int64_t t = s / nused;
+
+        const int32_t i = *(const int32_t *)((const char *) ids->data + e*ids->nb[0] + t*ids->nb[1]);
+
+        float      * d     = (float *)      ((char *) dst->data  + e*nb1  + t*nb2);   // db[:,e,t] (cols)
+        const char * g_col = (const char *) src1->data + e*nb11 + t*nb12;             // grad[:,e,t], element m at +m*nb10
+
+        for (int64_t m = 0; m < rows; ++m) {
+            const float gv = *(const float *) (g_col + m*nb10);
+            if (gv == 0.0f) {
+                continue;
+            }
+            const char * as_row = (const char *) src0->data + m*nb01 + (int64_t) i*nb02;
+            const float * w;
+            if (is_f32) {
+                w = (const float *) as_row;
+            } else {
+                to_float(as_row, wdata, cols);
+                w = wdata;
+            }
+            ggml_vec_mad_f32(cols, d, w, gv);
+        }
+    }
+}
+
 // ggml_compute_forward_scale
 
 static void ggml_compute_forward_scale_f32(

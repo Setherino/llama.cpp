@@ -1003,6 +1003,7 @@ static const char * GGML_OP_NAME[GGML_OP_COUNT] = {
 
     "MUL_MAT",
     "MUL_MAT_ID",
+    "MUL_MAT_ID_BACK",
     "OUT_PROD",
     "OUT_PROD_ID",
 
@@ -1079,7 +1080,7 @@ static const char * GGML_OP_NAME[GGML_OP_COUNT] = {
     "GLU",
 };
 
-static_assert(GGML_OP_COUNT == 98, "GGML_OP_COUNT != 98");
+static_assert(GGML_OP_COUNT == 99, "GGML_OP_COUNT != 99");
 
 static const char * GGML_OP_SYMBOL[GGML_OP_COUNT] = {
     "none",
@@ -1115,6 +1116,7 @@ static const char * GGML_OP_SYMBOL[GGML_OP_COUNT] = {
 
     "X*Y",
     "X[i]*Y",
+    "X[i]@Y",
     "X*Y",
     "X[i]#Y",
 
@@ -1191,7 +1193,7 @@ static const char * GGML_OP_SYMBOL[GGML_OP_COUNT] = {
     "glu(x)",
 };
 
-static_assert(GGML_OP_COUNT == 98, "GGML_OP_COUNT != 98");
+static_assert(GGML_OP_COUNT == 99, "GGML_OP_COUNT != 99");
 
 static_assert(GGML_OP_POOL_COUNT == 2, "GGML_OP_POOL_COUNT != 2");
 
@@ -3310,6 +3312,35 @@ struct ggml_tensor * ggml_mul_mat_id(
     result->op     = GGML_OP_MUL_MAT_ID;
     result->src[0] = as;
     result->src[1] = b;
+    result->src[2] = ids;
+
+    return result;
+}
+
+// ggml_mul_mat_id_back
+
+struct ggml_tensor * ggml_mul_mat_id_back(
+        struct ggml_context * ctx,
+        struct ggml_tensor  * as,    // [cols, rows, n_expert] (may be quantized)
+        struct ggml_tensor  * grad,  // [rows, n_expert_used, n_tokens] (f32)
+        struct ggml_tensor  * ids) { // [n_expert_used, n_tokens] (i32)
+    GGML_ASSERT(!ggml_is_transposed(as));
+    GGML_ASSERT(grad->type == GGML_TYPE_F32);
+    GGML_ASSERT(ids->type == GGML_TYPE_I32);
+    GGML_ASSERT(as->ne[3] == 1);
+    GGML_ASSERT(grad->ne[3] == 1);
+    GGML_ASSERT(ids->ne[2] == 1 && ids->ne[3] == 1);
+    GGML_ASSERT(as->ne[1] == grad->ne[0]);   // contract over the expert rows
+    GGML_ASSERT(ids->ne[0] == grad->ne[1]);  // one expert per used slot
+    GGML_ASSERT(ids->ne[1] == grad->ne[2]);  // one expert list per token
+
+    // db[:,e,t] = as[:,:,ids[e,t]] @ grad[:,e,t]
+    const int64_t ne[4] = { as->ne[0], grad->ne[1], grad->ne[2], 1 };
+    struct ggml_tensor * result = ggml_new_tensor(ctx, GGML_TYPE_F32, 4, ne);
+
+    result->op     = GGML_OP_MUL_MAT_ID_BACK;
+    result->src[0] = as;
+    result->src[1] = grad;
     result->src[2] = ids;
 
     return result;
@@ -6650,10 +6681,10 @@ static void ggml_compute_backward(
             //   c         -> [rows, n_used, n_tokens]
             struct ggml_tensor * ids = src2;
             if (src1_needs_grads) {
-                // db[:,e,t] = as[:,:,i] @ grad[:,e,t]  -> a routed matmul with the
-                // per-expert matrices used in transposed orientation.
-                struct ggml_tensor * as_t = ggml_cont(ctx, ggml_transpose(ctx, src0)); // [rows, cols, n_expert]
-                struct ggml_tensor * db   = ggml_mul_mat_id(ctx, as_t, grad, ids);      // [cols, n_used, n_tokens]
+                // db[:,e,t] = as[:,:,i] @ grad[:,e,t]. ggml_mul_mat_id_back dequantizes
+                // the expert rows on the fly, so this works for both F32 and quantized
+                // experts without transposing/materializing them.
+                struct ggml_tensor * db = ggml_mul_mat_id_back(ctx, src0, grad, ids);   // [cols, n_used, n_tokens]
                 if (!ggml_are_same_shape(db, src1)) {
                     // b was broadcast over the used-expert dim -> sum the gradient back down
                     db = ggml_repeat_back(ctx, db, src1);

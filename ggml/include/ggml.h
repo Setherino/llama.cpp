@@ -510,6 +510,7 @@ extern "C" {
 
         GGML_OP_MUL_MAT,
         GGML_OP_MUL_MAT_ID,
+        GGML_OP_MUL_MAT_ID_BACK,
         GGML_OP_OUT_PROD,
         GGML_OP_OUT_PROD_ID,
 
@@ -1437,6 +1438,20 @@ extern "C" {
             struct ggml_context * ctx,
             struct ggml_tensor  * as,
             struct ggml_tensor  * b,
+            struct ggml_tensor  * ids);
+
+    // gradient of ggml_mul_mat_id w.r.t. its routed input `b`: for each routed slot
+    // (e,t) with i = ids[e,t], db[:,e,t] = as[:,:,i] @ grad[:,e,t] (contract over the
+    // expert matrix rows). Dequantizes `as` one row at a time (bandwidth-cheap), so it
+    // works for both F32 and quantized experts without transposing/materializing them.
+    //   as   -> [cols, rows, n_expert]        (may be quantized)
+    //   grad -> [rows, n_expert_used, n_tokens] (F32)
+    //   ids  -> [n_expert_used, n_tokens] (i32)
+    //   result -> [cols, n_expert_used, n_tokens] (F32)
+    GGML_API struct ggml_tensor * ggml_mul_mat_id_back(
+            struct ggml_context * ctx,
+            struct ggml_tensor  * as,
+            struct ggml_tensor  * grad,
             struct ggml_tensor  * ids);
 
     // A: m columns, n rows,
