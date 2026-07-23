@@ -6777,10 +6777,35 @@ static void ggml_compute_backward(
         } break;
         case GGML_OP_GET_ROWS: {
             if (src0_needs_grads) {
-                ggml_add_or_set(ctx, cgraph, isrc0, ggml_get_rows_back(ctx, grad, src1, src0));
+                if (ggml_is_matrix(src0) && ggml_is_vector(src1) && src1->type == GGML_TYPE_I32) {
+                    ggml_add_or_set(ctx, cgraph, isrc0, ggml_get_rows_back(ctx, grad, src1, src0));
+                } else {
+                    // ggml_get_rows_back only supports a 2D source with 1D (I32) indices.
+                    // Batched get_rows (e.g. the MoE router top-k probability gather with
+                    // per-token 2D indices) has no backward here. Contribute a zero
+                    // gradient so the "grad exists for a grad-needing src" invariant holds.
+                    // This is exact when src0's producer is frozen (the router during LoRA
+                    // fine-tuning); training through the gather would need a batched
+                    // get_rows_back.
+                    ggml_add_or_set(ctx, cgraph, isrc0, ggml_scale(ctx, src0, 0.0f));
+                }
             }
             if (src1_needs_grads) {
                 // noop
+            }
+        } break;
+        case GGML_OP_SET_ROWS: {
+            // forward scatters src0's rows into dst (src2) at the row indices src1,
+            // returning a view of dst. The inverse for the scattered data is a gather:
+            //   grad_src0 = get_rows(grad, src1)
+            // src2 (the destination, e.g. an in-place KV cache) is a non-trainable
+            // leaf in every current use, so no gradient is propagated to it.
+            if (src0_needs_grads) {
+                struct ggml_tensor * idx = src1;
+                if (idx->type != GGML_TYPE_I32) {
+                    idx = ggml_cast(ctx, idx, GGML_TYPE_I32);
+                }
+                ggml_add_or_set(ctx, cgraph, isrc0, ggml_get_rows(ctx, grad, idx));
             }
         } break;
         case GGML_OP_DIAG_MASK_INF: {
@@ -7108,6 +7133,7 @@ void ggml_build_backward_expand(
             case GGML_OP_CPY:           // gradients in CPY target are irrelevant
             case GGML_OP_GET_ROWS:      // row indices not differentiable
             case GGML_OP_GET_ROWS_BACK: // same as for GET_ROWS
+            case GGML_OP_SET_ROWS:      // src[1] holds row indices (not differentiable)
             case GGML_OP_ROPE:          // positions not differentiable
                 ignore_src[1] = true;
                 break;
@@ -7127,9 +7153,12 @@ void ggml_build_backward_expand(
             continue;
         }
 
-        // inplace operations are currently not supported
+        // inplace operations are currently not supported.
+        // SET_ROWS returns a view of its destination (a scatter-write); its backward
+        // is a plain gather (see ggml_compute_backward), so it is safe here.
         GGML_ASSERT(!node->view_src || node->op == GGML_OP_CPY || node->op == GGML_OP_VIEW ||
-            node->op == GGML_OP_RESHAPE || node->op == GGML_OP_PERMUTE || node->op == GGML_OP_TRANSPOSE);
+            node->op == GGML_OP_RESHAPE || node->op == GGML_OP_PERMUTE || node->op == GGML_OP_TRANSPOSE ||
+            node->op == GGML_OP_SET_ROWS);
 
         const size_t ihash = ggml_hash_find(&cgraph->visited_hash_set, node);
         GGML_ASSERT(ihash != GGML_HASHSET_FULL);

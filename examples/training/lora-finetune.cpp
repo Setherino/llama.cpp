@@ -54,6 +54,9 @@ int main(int argc, char ** argv) {
     // OUT_PROD lacks an f16 path -> force f32 KV
     params.cache_type_k = GGML_TYPE_F32;
     params.cache_type_v = GGML_TYPE_F32;
+    // Flash attention (FLASH_ATTN_EXT) has no backward pass; training must use the
+    // explicit softmax(QK^T)V attention path.
+    params.flash_attn_type = LLAMA_FLASH_ATTN_TYPE_DISABLED;
 
     // output adapter path
     std::string out_file = params.out_file.empty() ? std::string("lora-trained.gguf") : params.out_file;

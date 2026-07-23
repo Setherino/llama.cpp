@@ -2322,14 +2322,18 @@ void llama_context::output_reorder() {
 //
 
 uint32_t llama_context::graph_max_nodes(uint32_t n_tokens) const {
+    // When optimizing (training), the graph also holds the backward pass, which
+    // adds several nodes per forward node; reserve extra capacity so the backward
+    // graph fits. (This only enlarges cheap graph metadata / scheduler bookkeeping.)
+    const uint32_t mult = opt_ctx ? 4u : 1u;
     if (model.arch == LLM_ARCH_QWEN3NEXT || model.arch == LLM_ARCH_KIMI_LINEAR || model.arch == LLM_ARCH_QWEN35 || model.arch == LLM_ARCH_QWEN35MOE) {
-        return std::max<uint32_t>(n_tokens * 40, 32u * model.n_tensors());
+        return mult * std::max<uint32_t>(n_tokens * 40, 32u * model.n_tensors());
     }
     uint32_t res = std::max<uint32_t>(1024u, 8u*model.n_tensors());
     for (const auto & lora : model.loras) {
         res += lora->get_n_nodes();
     }
-    return res;
+    return mult * res;
 }
 
 llm_graph_result * llama_context::get_gf_res_reserve() const {
@@ -3298,6 +3302,11 @@ void llama_context::opt_init(struct llama_model * model, struct llama_opt_params
             llama_set_param(aw.second.b, param_filter, param_filter_ud);
         }
     }
+
+    // opt_ctx is now set, so graph_max_nodes() returns the larger training capacity.
+    // Re-reserve the scheduler / graph results so the forward+backward graph fits.
+    sched_need_reserve = true;
+    sched_reserve();
 }
 
 void llama_context::opt_epoch_iter(
