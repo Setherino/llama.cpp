@@ -3889,7 +3889,7 @@ struct ggml_tensor * ggml_get_rows(
     GGML_ASSERT(a->ne[2] == b->ne[1]);
     GGML_ASSERT(a->ne[3] == b->ne[2]);
     GGML_ASSERT(b->ne[3] == 1);
-    GGML_ASSERT(b->type == GGML_TYPE_I32);
+    GGML_ASSERT(b->type == GGML_TYPE_I32 || b->type == GGML_TYPE_I64);
 
     // TODO: implement non F32 return
     enum ggml_type type = GGML_TYPE_F32;
@@ -6801,11 +6801,9 @@ static void ggml_compute_backward(
             // src2 (the destination, e.g. an in-place KV cache) is a non-trainable
             // leaf in every current use, so no gradient is propagated to it.
             if (src0_needs_grads) {
-                struct ggml_tensor * idx = src1;
-                if (idx->type != GGML_TYPE_I32) {
-                    idx = ggml_cast(ctx, idx, GGML_TYPE_I32);
-                }
-                ggml_add_or_set(ctx, cgraph, isrc0, ggml_get_rows(ctx, grad, idx));
+                // ggml_get_rows accepts I32 or I64 indices (src1 here holds the row
+                // indices; note SET_ROWS stores its args as src0=data, src1=indices).
+                ggml_add_or_set(ctx, cgraph, isrc0, ggml_get_rows(ctx, grad, src1));
             }
         } break;
         case GGML_OP_DIAG_MASK_INF: {

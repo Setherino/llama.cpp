@@ -4861,7 +4861,8 @@ static void ggml_compute_forward_get_rows_q(
         const int64_t i12 = i/(ne11*ne10);
         const int64_t i11 = (i - i12*ne11*ne10)/ne10;
         const int64_t i10 = (i - i12*ne11*ne10 - i11*ne10);
-        const int64_t i01 = *(int32_t *) ((char *) src1->data + i10*nb10 + i11*nb11 + i12*nb12);
+        const char * const idx_ptr = (char *) src1->data + i10*nb10 + i11*nb11 + i12*nb12;
+        const int64_t i01 = src1->type == GGML_TYPE_I64 ? *(const int64_t *) idx_ptr : *(const int32_t *) idx_ptr;
 
         GGML_ASSERT(i01 >= 0 && i01 < ne01);
 
@@ -4902,7 +4903,8 @@ static void ggml_compute_forward_get_rows_f16(
         const int64_t i12 = i/(ne11*ne10);
         const int64_t i11 = (i - i12*ne11*ne10)/ne10;
         const int64_t i10 = (i - i12*ne11*ne10 - i11*ne10);
-        const int64_t i01 = *(int32_t *) ((char *) src1->data + i10*nb10 + i11*nb11 + i12*nb12);
+        const char * const idx_ptr = (char *) src1->data + i10*nb10 + i11*nb11 + i12*nb12;
+        const int64_t i01 = src1->type == GGML_TYPE_I64 ? *(const int64_t *) idx_ptr : *(const int32_t *) idx_ptr;
 
         GGML_ASSERT(i01 >= 0 && i01 < ne01);
 
@@ -4943,7 +4945,8 @@ static void ggml_compute_forward_get_rows_bf16(
         const int64_t i12 = i/(ne11*ne10);
         const int64_t i11 = (i - i12*ne11*ne10)/ne10;
         const int64_t i10 = (i - i12*ne11*ne10 - i11*ne10);
-        const int64_t i01 = *(int32_t *) ((char *) src1->data + i10*nb10 + i11*nb11 + i12*nb12);
+        const char * const idx_ptr = (char *) src1->data + i10*nb10 + i11*nb11 + i12*nb12;
+        const int64_t i01 = src1->type == GGML_TYPE_I64 ? *(const int64_t *) idx_ptr : *(const int32_t *) idx_ptr;
 
         GGML_ASSERT(i01 >= 0 && i01 < ne01);
 
@@ -4984,7 +4987,8 @@ static void ggml_compute_forward_get_rows_f32(
         const int64_t i12 = i/(ne11*ne10);
         const int64_t i11 = (i - i12*ne11*ne10)/ne10;
         const int64_t i10 = (i - i12*ne11*ne10 - i11*ne10);
-        const int64_t i01 = *(int32_t *) ((char *) src1->data + i10*nb10 + i11*nb11 + i12*nb12);
+        const char * const idx_ptr = (char *) src1->data + i10*nb10 + i11*nb11 + i12*nb12;
+        const int64_t i01 = src1->type == GGML_TYPE_I64 ? *(const int64_t *) idx_ptr : *(const int32_t *) idx_ptr;
 
         GGML_ASSERT(i01 >= 0 && i01 < ne01);
 

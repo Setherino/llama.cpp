@@ -2325,7 +2325,7 @@ uint32_t llama_context::graph_max_nodes(uint32_t n_tokens) const {
     // When optimizing (training), the graph also holds the backward pass, which
     // adds several nodes per forward node; reserve extra capacity so the backward
     // graph fits. (This only enlarges cheap graph metadata / scheduler bookkeeping.)
-    const uint32_t mult = opt_ctx ? 4u : 1u;
+    const uint32_t mult = is_optimizing ? 4u : 1u;
     if (model.arch == LLM_ARCH_QWEN3NEXT || model.arch == LLM_ARCH_KIMI_LINEAR || model.arch == LLM_ARCH_QWEN35 || model.arch == LLM_ARCH_QWEN35MOE) {
         return mult * std::max<uint32_t>(n_tokens * 40, 32u * model.n_tensors());
     }
@@ -3249,6 +3249,15 @@ static void llama_set_param(struct ggml_tensor * tensor, llama_opt_param_filter 
 
 void llama_context::opt_init(struct llama_model * model, struct llama_opt_params lopt_params) {
     GGML_ASSERT(!opt_ctx);
+
+    // The forward+backward (training) graph needs more nodes than inference. Enlarge the
+    // scheduler/graph capacity BEFORE ggml_opt_init captures sched.get(): graph_max_nodes()
+    // keys off is_optimizing, and re-reserving after opt_ctx is created would free the very
+    // sched the optimizer holds a pointer to (use-after-free).
+    is_optimizing = true;
+    sched_need_reserve = true;
+    sched_reserve();
+
     model->hparams.n_ctx_train = lopt_params.n_ctx_train > 0 ? lopt_params.n_ctx_train : n_ctx();
     const uint32_t n_batch     = std::min(this->n_batch(),  model->hparams.n_ctx_train);
     const uint32_t n_ubatch    = std::min(this->n_ubatch(), n_batch);
@@ -3302,11 +3311,6 @@ void llama_context::opt_init(struct llama_model * model, struct llama_opt_params
             llama_set_param(aw.second.b, param_filter, param_filter_ud);
         }
     }
-
-    // opt_ctx is now set, so graph_max_nodes() returns the larger training capacity.
-    // Re-reserve the scheduler / graph results so the forward+backward graph fits.
-    sched_need_reserve = true;
-    sched_reserve();
 }
 
 void llama_context::opt_epoch_iter(

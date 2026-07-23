@@ -346,6 +346,7 @@ private:
 
     // training
     ggml_opt_context_t opt_ctx = nullptr;
+    bool               is_optimizing = false; // set before opt_ctx exists so graph_max_nodes() reserves training capacity
 
     ggml_threadpool_t threadpool       = nullptr;
     ggml_threadpool_t threadpool_batch = nullptr;
