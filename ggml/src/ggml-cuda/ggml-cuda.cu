@@ -5195,6 +5195,12 @@ static bool ggml_backend_cuda_device_supports_op(ggml_backend_dev_t dev, const g
                    op->src[1]->type == GGML_TYPE_F32 && op->src[2]->type == GGML_TYPE_I32;
         case GGML_OP_GET_ROWS:
             {
+                // the CUDA get_rows kernels read I32 indices only; I64 indices
+                // (e.g. the KV-cache idxs used by the SET_ROWS backward) must fall
+                // back to the CPU backend, which handles both.
+                if (op->src[1]->type != GGML_TYPE_I32) {
+                    return false;
+                }
                 switch (op->src[0]->type) {
                     case GGML_TYPE_F16:
                     case GGML_TYPE_F32:
