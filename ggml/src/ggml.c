@@ -6598,6 +6598,23 @@ static void ggml_compute_backward(
                 ggml_add_or_set(ctx, cgraph, isrc0, ggml_repeat(ctx, grad, src0));
             }
         } break;
+        case GGML_OP_CUMSUM: {
+            if (src0_needs_grads) {
+                // forward: dst[j] = sum_{i<=j} src[i] (along ne0)
+                // backward: grad_src[j] = sum_{i>=j} grad[i] = total - cumsum(grad)[j] + grad[j]
+                struct ggml_tensor * cs    = ggml_cumsum(ctx, grad);
+                struct ggml_tensor * total = ggml_sum_rows(ctx, grad);            // [1, ne1, ne2, ne3]
+                struct ggml_tensor * gsrc  = ggml_add(ctx, ggml_sub(ctx, grad, cs), total); // total broadcasts over ne0
+                ggml_add_or_set(ctx, cgraph, isrc0, gsrc);
+            }
+        } break;
+        case GGML_OP_TRI: {
+            if (src0_needs_grads) {
+                // forward zeros the masked triangle: dst = mask ? src : 0 -> grad passes through the same mask
+                const enum ggml_tri_type ttype = (enum ggml_tri_type) ggml_get_op_params_i32(tensor, 0);
+                ggml_add_or_set(ctx, cgraph, isrc0, ggml_tri(ctx, ggml_cont(ctx, grad), ttype));
+            }
+        } break;
         case GGML_OP_MEAN: {
             if (src0_needs_grads) {
                 ggml_add1_or_set(ctx, cgraph, isrc0, ggml_scale_impl(ctx, grad, 1.0f/src0->ne[0], 0.0, false));
