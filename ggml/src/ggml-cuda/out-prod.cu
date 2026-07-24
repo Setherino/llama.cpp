@@ -9,9 +9,9 @@ void ggml_cuda_out_prod(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
 
     GGML_TENSOR_BINARY_OP_LOCALS
 
-    GGML_ASSERT(src0->type == GGML_TYPE_F32);
     GGML_ASSERT(src1->type == GGML_TYPE_F32);
     GGML_ASSERT(dst->type  == GGML_TYPE_F32);
+    GGML_ASSERT(src0->type == GGML_TYPE_F32 || ggml_is_quantized(src0->type));
 
     GGML_ASSERT(ne01 == ne11);
     GGML_ASSERT(ne0 == ne00);
@@ -23,7 +23,6 @@ void ggml_cuda_out_prod(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
     GGML_ASSERT(ne2 == src1->ne[2]);
     GGML_ASSERT(ne3 == src1->ne[3]);
 
-    const float * src0_d = (const float *) src0->data;
     const float * src1_d = (const float *) src1->data;
     float       *  dst_d = (float       *)  dst->data;
 
@@ -35,7 +34,29 @@ void ggml_cuda_out_prod(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
 
     CUBLAS_CHECK(cublasSetStream(handle, stream));
 
-    const int64_t lda = nb01 / sizeof(float);
+    // Dequantize the (frozen) src0 weight to F32 on demand so the backward
+    // input-gradient works for quantized weights (e.g. attention projections in
+    // LoRA training). F32 src0 is used directly. s0{1,2,3} are src0 element strides.
+    const float * src0_d;
+    int64_t s01, s02, s03;
+    ggml_cuda_pool_alloc<float> src0_alloc(ctx.pool());
+    if (src0->type == GGML_TYPE_F32) {
+        src0_d = (const float *) src0->data;
+        s01 = nb01 / sizeof(float);
+        s02 = nb02 / sizeof(float);
+        s03 = nb03 / sizeof(float);
+    } else {
+        to_fp32_cuda_t to_fp32 = ggml_get_to_fp32_cuda(src0->type);
+        GGML_ASSERT(to_fp32 != nullptr);
+        src0_alloc.alloc(ggml_nelements(src0));
+        to_fp32(src0->data, src0_alloc.get(), ggml_nelements(src0), stream); // contiguous [ne00,ne01,ne02,ne03]
+        src0_d = src0_alloc.get();
+        s01 = ne00;
+        s02 = ne00*ne01;
+        s03 = ne00*ne01*ne02;
+    }
+
+    const int64_t lda = s01;
     const int64_t ldc = nb1  / sizeof(float);
 
     const bool src1_T = ggml_is_transposed(src1);
@@ -43,9 +64,7 @@ void ggml_cuda_out_prod(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
     const int64_t           ldb            = (src1_T ?        nb10 :        nb11) /  sizeof(float);
     GGML_ASSERT(                             (src1_T ?        nb11 :        nb10) == sizeof(float));
 
-    // data strides in dimensions 2/3
-    const size_t s02 = nb02 / sizeof(float);
-    const size_t s03 = nb03 / sizeof(float);
+    // data strides in dimensions 2/3 (s02/s03 for src0 are set above)
     const size_t s12 = nb12 / sizeof(float);
     const size_t s13 = nb13 / sizeof(float);
     const size_t s2  = nb2  / sizeof(float);
