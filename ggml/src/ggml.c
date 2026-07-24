@@ -6615,6 +6615,38 @@ static void ggml_compute_backward(
                 ggml_add_or_set(ctx, cgraph, isrc0, ggml_tri(ctx, ggml_cont(ctx, grad), ttype));
             }
         } break;
+        case GGML_OP_PAD: {
+            if (src0_needs_grads) {
+                // forward pads with zeros; grad of the original region is a crop of grad
+                // at the left-pad offset (non-circular pad only).
+                GGML_ASSERT(ggml_get_op_params_i32(tensor, 8) == 0 && "backward not implemented for circular pad");
+                const int64_t lp0 = ggml_get_op_params_i32(tensor, 0);
+                const int64_t lp1 = ggml_get_op_params_i32(tensor, 2);
+                const int64_t lp2 = ggml_get_op_params_i32(tensor, 4);
+                const int64_t lp3 = ggml_get_op_params_i32(tensor, 6);
+                const size_t offset = lp0*grad->nb[0] + lp1*grad->nb[1] + lp2*grad->nb[2] + lp3*grad->nb[3];
+                struct ggml_tensor * gsrc = ggml_view_4d(ctx, grad,
+                    src0->ne[0], src0->ne[1], src0->ne[2], src0->ne[3],
+                    grad->nb[1], grad->nb[2], grad->nb[3], offset);
+                ggml_add_or_set(ctx, cgraph, isrc0, ggml_cont(ctx, gsrc));
+            }
+        } break;
+        case GGML_OP_CONCAT: {
+            const int32_t dim = ggml_get_op_params_i32(tensor, 0);
+            if (src0_needs_grads) {
+                struct ggml_tensor * ga = ggml_view_4d(ctx, grad,
+                    src0->ne[0], src0->ne[1], src0->ne[2], src0->ne[3],
+                    grad->nb[1], grad->nb[2], grad->nb[3], 0);
+                ggml_add_or_set(ctx, cgraph, isrc0, ggml_cont(ctx, ga));
+            }
+            if (src1_needs_grads) {
+                const size_t offset = (size_t) src0->ne[dim] * grad->nb[dim];
+                struct ggml_tensor * gb = ggml_view_4d(ctx, grad,
+                    src1->ne[0], src1->ne[1], src1->ne[2], src1->ne[3],
+                    grad->nb[1], grad->nb[2], grad->nb[3], offset);
+                ggml_add_or_set(ctx, cgraph, isrc1, ggml_cont(ctx, gb));
+            }
+        } break;
         case GGML_OP_MEAN: {
             if (src0_needs_grads) {
                 ggml_add1_or_set(ctx, cgraph, isrc0, ggml_scale_impl(ctx, grad, 1.0f/src0->ne[0], 0.0, false));
