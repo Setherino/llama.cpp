@@ -6647,6 +6647,17 @@ static void ggml_compute_backward(
                 ggml_add_or_set(ctx, cgraph, isrc1, ggml_cont(ctx, gb));
             }
         } break;
+        case GGML_OP_L2_NORM: {
+            if (src0_needs_grads) {
+                // forward: y = x / ||x||  (per row over ne0), ||x|| = max(sqrt(sum x^2), eps)
+                // backward: grad_x = (grad - y*<grad,y>) / ||x||   (exact where sqrt(sum x^2) > eps)
+                struct ggml_tensor * y     = tensor;
+                struct ggml_tensor * dot   = ggml_sum_rows(ctx, ggml_mul(ctx, grad, y));      // [1, ...]
+                struct ggml_tensor * inner = ggml_sub(ctx, grad, ggml_mul(ctx, y, dot));       // grad - y*dot
+                struct ggml_tensor * norm  = ggml_sqrt(ctx, ggml_sum_rows(ctx, ggml_mul(ctx, src0, src0))); // [1, ...]
+                ggml_add_or_set(ctx, cgraph, isrc0, ggml_div(ctx, inner, norm));
+            }
+        } break;
         case GGML_OP_MEAN: {
             if (src0_needs_grads) {
                 ggml_add1_or_set(ctx, cgraph, isrc0, ggml_scale_impl(ctx, grad, 1.0f/src0->ne[0], 0.0, false));
@@ -7008,6 +7019,13 @@ static void ggml_compute_backward(
                 case GGML_UNARY_OP_SOFTPLUS: {
                     if (src0_needs_grads) {
                         ggml_add_or_set(ctx, cgraph, isrc0, ggml_mul(ctx, grad, ggml_sigmoid(ctx, src0)));
+                    }
+                } break;
+                case GGML_UNARY_OP_SIGMOID: {
+                    if (src0_needs_grads) {
+                        // d/dx sigmoid = y*(1-y) = y - y*y,  y = tensor (the forward output)
+                        ggml_add_or_set(ctx, cgraph, isrc0,
+                            ggml_mul(ctx, grad, ggml_sub(ctx, tensor, ggml_mul(ctx, tensor, tensor))));
                     }
                 } break;
                 default: {
