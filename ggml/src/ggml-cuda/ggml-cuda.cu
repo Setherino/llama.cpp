@@ -2989,6 +2989,9 @@ static bool ggml_cuda_compute_forward(ggml_backend_cuda_context & ctx, struct gg
         case GGML_OP_OUT_PROD_ID:
             ggml_cuda_out_prod_id(ctx, dst);
             break;
+        case GGML_OP_MUL_MAT_ID_BACK:
+            ggml_cuda_mul_mat_id_back(ctx, dst);
+            break;
         case GGML_OP_SCALE:
             ggml_cuda_op_scale(ctx, dst);
             break;
@@ -5193,6 +5196,11 @@ static bool ggml_backend_cuda_device_supports_op(ggml_backend_dev_t dev, const g
         case GGML_OP_OUT_PROD_ID:
             return op->type == GGML_TYPE_F32 && op->src[0]->type == GGML_TYPE_F32 &&
                    op->src[1]->type == GGML_TYPE_F32 && op->src[2]->type == GGML_TYPE_I32;
+        case GGML_OP_MUL_MAT_ID_BACK:
+            // src0 (experts) F32 or any type with a to_fp32 dequant (incl. K-quants)
+            return op->type == GGML_TYPE_F32 && op->src[1]->type == GGML_TYPE_F32 &&
+                   op->src[2]->type == GGML_TYPE_I32 &&
+                   (op->src[0]->type == GGML_TYPE_F32 || ggml_is_quantized(op->src[0]->type));
         case GGML_OP_GET_ROWS:
             {
                 // the CUDA get_rows kernels read I32 indices only; I64 indices

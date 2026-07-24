@@ -1,4 +1,5 @@
 #include "out-prod.cuh"
+#include "convert.cuh"
 
 #include <cstdint>
 
@@ -184,5 +185,101 @@ void ggml_cuda_out_prod_id(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
         a_d, g_d, ids_d, dst_d,
         cols, rows, nexp, r, nused, ntok,
         a_s1, a_s2, g_s1, g_s2, id_s0, id_s1, d_s1, d_s2);
+    CUDA_CHECK(cudaGetLastError());
+}
+
+// ggml_cuda_mul_mat_id_back
+//
+// db[:,e,t] = as[:,:,i] @ grad[:,e,t],  i = ids[e,t]  (contract over expert rows)
+// The experts `as` (src0) may be quantized; they are dequantized to F32 scratch
+// once via the type-generic to_fp32 path (handles K-quants), then contracted.
+// NOTE: this materializes the dequantized experts. A fused per-row-dequant kernel
+// would save that bandwidth/memory (needed at 80B scale); F32 here keeps the F32
+// gradient check exact and handles all quant types generically.
+static __global__ void mul_mat_id_back_f32(
+        const float   * __restrict__ as,   // [cols, rows, nexp] F32 (dequantized)
+        const float   * __restrict__ grad, // [rows, nused, ntok]
+        const int32_t * __restrict__ ids,  // [nused, ntok]
+        float         * __restrict__ dst,  // [cols, nused, ntok]
+        const int cols, const int rows, const int nused, const int ntok,
+        const int64_t as_s1, const int64_t as_s2,
+        const int64_t g_s1,  const int64_t g_s2,
+        const int64_t id_s0, const int64_t id_s1,
+        const int64_t d_s1,  const int64_t d_s2) {
+
+    const int k = blockIdx.x * blockDim.x + threadIdx.x; // cols
+    const int s = blockIdx.y;                            // slot = e + t*nused
+    if (k >= cols) {
+        return;
+    }
+    const int e = s % nused;
+    const int t = s / nused;
+    const int i = ids[(int64_t) e * id_s0 + (int64_t) t * id_s1];
+
+    const float * as_col = as   + k + (int64_t) i * as_s2;      // as[k, :, i], row stride as_s1
+    const float * g_col  = grad + (int64_t) e * g_s1 + (int64_t) t * g_s2; // grad[:, e, t], m stride 1
+
+    float acc = 0.0f;
+    for (int m = 0; m < rows; ++m) {
+        acc += as_col[(int64_t) m * as_s1] * g_col[m];
+    }
+    dst[(int64_t) k + (int64_t) e * d_s1 + (int64_t) t * d_s2] = acc;
+}
+
+void ggml_cuda_mul_mat_id_back(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
+    const ggml_tensor * src0 = dst->src[0]; // as   [cols, rows, nexp] (maybe quantized)
+    const ggml_tensor * src1 = dst->src[1]; // grad [rows, nused, ntok]
+    const ggml_tensor * ids  = dst->src[2];
+
+    GGML_ASSERT(dst->type  == GGML_TYPE_F32);
+    GGML_ASSERT(src1->type == GGML_TYPE_F32);
+    GGML_ASSERT(ids->type  == GGML_TYPE_I32);
+
+    const int64_t cols  = src0->ne[0];
+    const int64_t rows  = src0->ne[1];
+    const int64_t nexp  = src0->ne[2];
+    const int64_t nused = src1->ne[1];
+    const int64_t ntok  = src1->ne[2];
+
+    GGML_ASSERT(src1->ne[0] == rows);
+    GGML_ASSERT(dst->ne[0] == cols && dst->ne[1] == nused && dst->ne[2] == ntok);
+    GGML_ASSERT(src1->nb[0] == sizeof(float));
+    GGML_ASSERT(dst->nb[0]  == sizeof(float));
+
+    cudaStream_t stream = ctx.stream();
+
+    const float * as_f32;
+    int64_t as_s1, as_s2;
+    ggml_cuda_pool_alloc<float> as_alloc(ctx.pool());
+    if (src0->type == GGML_TYPE_F32) {
+        GGML_ASSERT(src0->nb[0] == sizeof(float));
+        as_f32 = (const float *) src0->data;
+        as_s1  = src0->nb[1] / sizeof(float);
+        as_s2  = src0->nb[2] / sizeof(float);
+    } else {
+        to_fp32_cuda_t to_fp32 = ggml_get_to_fp32_cuda(src0->type);
+        GGML_ASSERT(to_fp32 != nullptr);
+        as_alloc.alloc(cols * rows * nexp);
+        to_fp32(src0->data, as_alloc.get(), cols * rows * nexp, stream); // contiguous [cols,rows,nexp]
+        as_f32 = as_alloc.get();
+        as_s1  = cols;
+        as_s2  = cols * rows;
+    }
+
+    const int64_t g_s1  = src1->nb[1] / sizeof(float);
+    const int64_t g_s2  = src1->nb[2] / sizeof(float);
+    const int64_t id_s0 = ids->nb[0] / sizeof(int32_t);
+    const int64_t id_s1 = ids->nb[1] / sizeof(int32_t);
+    const int64_t d_s1  = dst->nb[1] / sizeof(float);
+    const int64_t d_s2  = dst->nb[2] / sizeof(float);
+
+    const int BX = 64;
+    const dim3 block(BX, 1, 1);
+    const dim3 grid((cols + BX - 1) / BX, (unsigned) (nused * ntok), 1);
+
+    mul_mat_id_back_f32<<<grid, block, 0, stream>>>(
+        as_f32, (const float *) src1->data, (const int32_t *) ids->data, (float *) dst->data,
+        (int) cols, (int) rows, (int) nused, (int) ntok,
+        as_s1, as_s2, g_s1, g_s2, id_s0, id_s1, d_s1, d_s2);
     CUDA_CHECK(cudaGetLastError());
 }
