@@ -6684,6 +6684,29 @@ static void ggml_compute_backward(
                     ggml_tri(ctx, ga, lower ? GGML_TRI_TYPE_LOWER_DIAG : GGML_TRI_TYPE_UPPER_DIAG));
             }
         } break;
+        case GGML_OP_DIAG: {
+            if (src0_needs_grads) {
+                // forward writes src0 along the diagonal of a square matrix and zeroes the rest,
+                // so only the diagonal of the incoming gradient reaches src0. Masking to both
+                // triangles at once leaves just the diagonal; the row sums then pick it out.
+                struct ggml_tensor * g = ggml_is_contiguous(grad) ? grad : ggml_cont(ctx, grad);
+                struct ggml_tensor * d = ggml_tri(ctx,
+                    ggml_tri(ctx, g, GGML_TRI_TYPE_LOWER_DIAG), GGML_TRI_TYPE_UPPER_DIAG);
+                // [n, n, ...] -> row sums [1, n, ...] -> [n, 1, ...] to match src0
+                ggml_add_or_set(ctx, cgraph, isrc0,
+                    ggml_cont(ctx, ggml_transpose(ctx, ggml_sum_rows(ctx, d))));
+            }
+        } break;
+        case GGML_OP_FILL: {
+            if (src0_needs_grads) {
+                // the result is a constant; it does not depend on src0's values at all. src0 still
+                // needs *a* gradient because it is reachable from a parameter -- models build
+                // constants by filling a view of a live tensor, which is the only way to get a
+                // shaped, allocated buffer at graph-build time.
+                struct ggml_tensor * z = ggml_is_contiguous(src0) ? src0 : ggml_cont(ctx, src0);
+                ggml_add_or_set(ctx, cgraph, isrc0, ggml_scale(ctx, z, 0.0f));
+            }
+        } break;
         case GGML_OP_CLAMP: {
             if (src0_needs_grads) {
                 // forward: y = min(max(x, lo), hi). The gradient passes through untouched where x
@@ -7000,12 +7023,13 @@ static void ggml_compute_backward(
                 axb[axis1] = 1;
                 axb[axis2] = 2;
                 axb[axis3] = 3;
-                ggml_add_or_set(ctx, cgraph, isrc0, ggml_permute(ctx, grad, axb[0], axb[1], axb[2], axb[3]));
+                ggml_add_or_set(ctx, cgraph, isrc0,
+                    ggml_cont(ctx, ggml_permute(ctx, grad, axb[0], axb[1], axb[2], axb[3])));
             }
         } break;
         case GGML_OP_TRANSPOSE: {
             if (src0_needs_grads) {
-                ggml_add_or_set(ctx, cgraph, isrc0, ggml_transpose(ctx, grad));
+                ggml_add_or_set(ctx, cgraph, isrc0, ggml_cont(ctx, ggml_transpose(ctx, grad)));
             }
         } break;
         case GGML_OP_GET_ROWS: {
