@@ -200,6 +200,7 @@ llama_context::llama_context(
 
     cparams.fused_gdn_ar = true;
     cparams.fused_gdn_ch = true;
+    cparams.optimizing   = false;
     cparams.auto_fgdn    = true;
 
     // with causal attention, the batch size is limited by the context size
@@ -3249,6 +3250,14 @@ static void llama_set_param(struct ggml_tensor * tensor, llama_opt_param_filter 
 
 void llama_context::opt_init(struct llama_model * model, struct llama_opt_params lopt_params) {
     GGML_ASSERT(!opt_ctx);
+
+    // The fused gated-delta-net kernels are single ops with no backward. Their manual chunked
+    // equivalent is assembled from ordinary differentiable primitives and produces the same
+    // result, so a training graph has to take that path. Must happen before sched_reserve()
+    // below so the reserved graph matches the graph training will actually build.
+    cparams.fused_gdn_ar = false;
+    cparams.fused_gdn_ch = false;
+    cparams.optimizing   = true;
 
     // The forward+backward (training) graph needs more nodes than inference. Enlarge the
     // scheduler/graph capacity BEFORE ggml_opt_init captures sched.get(): graph_max_nodes()

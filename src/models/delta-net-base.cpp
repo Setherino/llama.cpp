@@ -259,7 +259,13 @@ std::pair<ggml_tensor *, ggml_tensor *> llm_build_delta_net_base::build_delta_ne
         ggml_tensor * o_ch = ggml_add(ctx0, attn_inter, v_attn);
         cb(o_ch, "dnet_add_ch_attn_out", il);
 
-        v = ggml_set_inplace(ctx0, v, o_ch, v->nb[1], v->nb[2], v->nb[3], chunk * v->nb[2]);
+        // v is write-only from here on (every read in this loop slices v_t/k_cd/kq/q_g_exp/kg_t,
+        // never v), so the in-place write is safe for inference. A training graph still cannot use
+        // it: ggml_build_backward_expand rejects in-place nodes because an overwritten buffer may
+        // be a value some other backward pass still needs.
+        v = cparams.optimizing
+            ? ggml_set        (ctx0, v, o_ch, v->nb[1], v->nb[2], v->nb[3], chunk * v->nb[2])
+            : ggml_set_inplace(ctx0, v, o_ch, v->nb[1], v->nb[2], v->nb[3], chunk * v->nb[2]);
 
         // kgdmulvnew = (key_gdiff).transpose(-1, -2) @ v_new
         // TODO: head broadcast might not work here - probably will need a transpose

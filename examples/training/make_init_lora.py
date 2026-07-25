@@ -8,7 +8,11 @@ GGML_OP_MUL_MAT_ID's backward). Shapes follow llama.cpp's adapter convention:
   base [in, out, n_expert] -> lora_a ne=[in, rank, n_exp], lora_b ne=[rank, out, n_exp]
 (numpy array shapes are the reverse of ggml ne order)
 
-Usage: make_init_lora.py <base.gguf> <out_adapter.gguf> [rank] [alpha]
+Usage: make_init_lora.py <base.gguf> <out_adapter.gguf> [rank] [alpha] [targets]
+
+targets is an optional comma-separated list of tensor-name suffixes, e.g.
+"attn_q.weight,attn_output.weight". Restricting it keeps the adapter small: on a
+512-expert model the expert matmuls alone run to several GB at rank 8.
 """
 import sys, numpy as np, gguf
 
@@ -21,6 +25,7 @@ def main():
     base, out = sys.argv[1], sys.argv[2]
     rank  = int(sys.argv[3]) if len(sys.argv) > 3 else 8
     alpha = float(sys.argv[4]) if len(sys.argv) > 4 else float(rank)
+    targets = tuple(s.strip() for s in sys.argv[5].split(",")) if len(sys.argv) > 5 else DEFAULT_TARGETS
 
     r = gguf.GGUFReader(base)
     def kv_str(k):
@@ -35,7 +40,7 @@ def main():
     rng = np.random.default_rng(0)
     n = 0
     for t in r.tensors:
-        if not any(t.name.endswith(s) for s in DEFAULT_TARGETS):
+        if not any(t.name.endswith(s) for s in targets):
             continue
         ne = [int(x) for x in t.shape]   # ggml ne order [in, out(, n_exp)]
         if len(ne) == 2:
