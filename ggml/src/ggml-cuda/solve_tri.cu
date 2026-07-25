@@ -41,6 +41,7 @@ static void solve_tri_f32_cublas(ggml_backend_cuda_context & ctx,
                                  size_t                      s13,
                                  size_t                      s2,
                                  size_t                      s3,
+                                 bool                        lower,
                                  cudaStream_t                stream) {
     const float   alpha         = 1.0f;
     const int64_t total_batches = ne02 * ne03;
@@ -69,7 +70,10 @@ static void solve_tri_f32_cublas(ggml_backend_cuda_context & ctx,
 
     // Yes, this is necessary, without this we get RMSE errors
     CUBLAS_CHECK(cublasSetMathMode(ctx.cublas_handle(id), CUBLAS_DEFAULT_MATH));
-    CUBLAS_CHECK(cublasStrsmBatched(ctx.cublas_handle(id), CUBLAS_SIDE_RIGHT, CUBLAS_FILL_MODE_UPPER, CUBLAS_OP_N,
+    // ggml is row-major while cuBLAS is column-major, so the column-major view of A is already its
+    // transpose: a row-major lower-triangular A presents as upper, and vice versa.
+    CUBLAS_CHECK(cublasStrsmBatched(ctx.cublas_handle(id), CUBLAS_SIDE_RIGHT,
+                                    lower ? CUBLAS_FILL_MODE_UPPER : CUBLAS_FILL_MODE_LOWER, CUBLAS_OP_N,
                                     CUBLAS_DIAG_NON_UNIT, k, n, &alpha, A_ptrs_dev, n, X_ptrs_dev, k, total_batches));
 
     // revert to standard mode from common.cuh
@@ -250,7 +254,7 @@ static void solve_tri_f32_cuda(const float * A,
 }
 
 void ggml_cuda_op_solve_tri(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
-    const ggml_tensor * src0 = dst->src[0];  // A (n×n, lower triangular)
+    const ggml_tensor * src0 = dst->src[0];  // A (n×n, triangular)
     const ggml_tensor * src1 = dst->src[1];  // B (n×k)
 
     ggml_is_contiguous(src0);
@@ -261,7 +265,10 @@ void ggml_cuda_op_solve_tri(ggml_backend_cuda_context & ctx, ggml_tensor * dst) 
     const int64_t ne02 = src0->ne[2];
     const int64_t ne03 = src0->ne[3];
 
-    if (n <= MAX_N_FAST && k <= MAX_K_FAST) {
+    const bool lower = ggml_get_op_params_i32(dst, 1) != 0;
+
+    // the fast kernel only implements forward substitution; the upper variant goes through trsm
+    if (lower && n <= MAX_N_FAST && k <= MAX_K_FAST) {
         solve_tri_f32_cuda((const float *) src0->data, (const float *) src1->data, (float *) dst->data, n, k,
                            src0->ne[2], src0->ne[3], src0->nb[2] / sizeof(float), src0->nb[3] / sizeof(float),
                            src1->nb[2] / sizeof(float), src1->nb[3] / sizeof(float), dst->nb[2] / sizeof(float),
@@ -270,6 +277,6 @@ void ggml_cuda_op_solve_tri(ggml_backend_cuda_context & ctx, ggml_tensor * dst) 
         solve_tri_f32_cublas(ctx, (const float *) src0->data, (const float *) src1->data, (float *) dst->data, n, k,
                              ne02, ne03, src0->nb[2] / sizeof(float), src0->nb[3] / sizeof(float),
                              src1->nb[2] / sizeof(float), src1->nb[3] / sizeof(float), dst->nb[2] / sizeof(float),
-                             dst->nb[3] / sizeof(float), ctx.stream());
+                             dst->nb[3] / sizeof(float), lower, ctx.stream());
     }
 }

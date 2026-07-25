@@ -190,6 +190,48 @@ static void init_tensor_kq_mask(ggml_tensor * tensor, float min = -1.0f, float m
 }
 
 // generate a lower triangular matrix
+// Triangular, with a dominant diagonal: off-diagonal entries are scaled so each row sums to less
+// than the diagonal, which bounds the condition number independently of n. A triangular matrix
+// drawn uniformly (diagonal included) has an inverse that grows exponentially in n, so both the
+// backend comparison and the finite-difference gradient check end up measuring amplified round-off
+// rather than the op.
+static void init_tensor_tri_diagdom(ggml_tensor * tensor, bool lower) {
+    GGML_ASSERT(tensor->type == GGML_TYPE_F32);
+    GGML_ASSERT(tensor->ne[0] == tensor->ne[1]);
+
+    GGML_TENSOR_LOCALS(int32_t, ne, tensor, ne);
+    GGML_TENSOR_LOCALS(size_t, nb, tensor, nb);
+
+    std::vector<float> data_f32(ne0*ne1*ne2*ne3);
+
+    std::random_device rd;
+    std::mt19937 gen(rd());
+    std::uniform_real_distribution<float> dis_off(-1.0f, 1.0f);
+    std::uniform_real_distribution<float> dis_diag(1.0f, 2.0f);
+
+    const float scale = 0.5f / (float) (ne0 > 1 ? ne0 : 1);
+
+    for (int64_t i3 = 0; i3 < ne3; i3++) {
+        for (int64_t i2 = 0; i2 < ne2; i2++) {
+            for (int64_t i1 = 0; i1 < ne1; i1++) {
+                for (int64_t i0 = 0; i0 < ne0; i0++) {
+                    const int64_t idx = (i0 * nb0 + i1 * nb1 + i2 * nb2 + i3 * nb3) / sizeof(float);
+                    const bool in_tri = lower ? (i0 <= i1) : (i0 >= i1);
+                    if (i0 == i1) {
+                        data_f32[idx] = dis_diag(gen);
+                    } else if (in_tri) {
+                        data_f32[idx] = dis_off(gen) * scale;
+                    } else {
+                        data_f32[idx] = 0.0f;
+                    }
+                }
+            }
+        }
+    }
+
+    ggml_backend_tensor_set(tensor, data_f32.data(), 0, ggml_nbytes(tensor));
+}
+
 static void init_tensor_tril(ggml_tensor * tensor, float min = -1.0f, float max = 1.0f) {
     GGML_ASSERT(tensor->type == GGML_TYPE_F32);
     GGML_ASSERT(tensor->ne[0] == tensor->ne[1]);
@@ -1191,6 +1233,14 @@ struct test_case {
 
     virtual void initialize_tensors(ggml_context * ctx) {
         for (ggml_tensor * t = ggml_get_first_tensor(ctx); t != nullptr; t = ggml_get_next_tensor(ctx, t)) {
+            // A view owns no data, so initializing one writes through to its parent. In grad mode the
+            // backward graph can hold a view of a parameter (a transpose, say), and initializing that
+            // view overwrites the parameter *after* the test case set it up -- silently replacing a
+            // carefully constructed input with uniform noise. Every tensor that owns data is visited
+            // in its own right, so views can be skipped.
+            if (t->view_src != nullptr) {
+                continue;
+            }
             init_tensor_uniform(t);
         }
     }
@@ -6981,8 +7031,9 @@ struct test_solve_tri : public test_case {
     const ggml_type              type;
     const std::array<int64_t, 4> ne_lhs;
     const std::array<int64_t, 4> ne_rhs;
+    const bool                   lower;
 
-    std::string vars() override { return VARS_TO_STR3(type, ne_lhs, ne_rhs); }
+    std::string vars() override { return VARS_TO_STR4(type, ne_lhs, ne_rhs, lower); }
 
     uint64_t op_flops(ggml_tensor * t) override {
         GGML_UNUSED(t);
@@ -6995,9 +7046,14 @@ struct test_solve_tri : public test_case {
 
     test_solve_tri(ggml_type type = GGML_TYPE_F32,
             std::array<int64_t, 4> ne_lhs = { 10, 10, 4, 3 },
-            std::array<int64_t, 4> ne_rhs = { 3, 10, 4, 3 }
+            std::array<int64_t, 4> ne_rhs = { 3, 10, 4, 3 },
+            bool lower = true
         )
-        : type(type), ne_lhs(ne_lhs), ne_rhs(ne_rhs) {}
+        : type(type), ne_lhs(ne_lhs), ne_rhs(ne_rhs), lower(lower) {}
+
+    bool grad_precise() override {
+        return true;
+    }
 
     ggml_tensor * build_graph(ggml_context * ctx) override {
         ggml_tensor * a = ggml_new_tensor_4d(ctx, type, ne_lhs[0], ne_lhs[1], ne_lhs[2], ne_lhs[3]);
@@ -7008,7 +7064,7 @@ struct test_solve_tri : public test_case {
         ggml_set_param(b);
         ggml_set_name(b, "b");
 
-        ggml_tensor * out = ggml_solve_tri(ctx, a, b, true, true, false);
+        ggml_tensor * out = ggml_solve_tri(ctx, a, b, true, lower, false);
         ggml_set_name(out, "out");
 
         return out;
@@ -7016,9 +7072,11 @@ struct test_solve_tri : public test_case {
 
     void initialize_tensors(ggml_context * ctx) override {
         for (ggml_tensor * t = ggml_get_first_tensor(ctx); t != NULL; t = ggml_get_next_tensor(ctx, t)) {
+            if (t->view_src != NULL) {
+                continue;
+            }
             if (strcmp(t->name, "a") == 0) {
-                // note: avoid zeros in the diagonal
-                init_tensor_tril(t, 0.1, 1.0f);
+                init_tensor_tri_diagdom(t, lower);
             } else {
                 init_tensor_uniform(t, -1.0f, 1.0f);
             }
@@ -9118,6 +9176,16 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
 
     test_cases.emplace_back(new test_solve_tri());
     test_cases.emplace_back(new test_solve_tri(GGML_TYPE_F32, { 11, 11, 1, 1 }, { 5, 11, 1, 1 }));
+    // small enough for the finite-difference gradient check, both triangles
+    test_cases.emplace_back(new test_solve_tri(GGML_TYPE_F32, {  4,  4, 1, 1 }, {  2,  4, 1, 1 }, true));
+    test_cases.emplace_back(new test_solve_tri(GGML_TYPE_F32, {  4,  4, 1, 1 }, {  2,  4, 1, 1 }, false));
+    test_cases.emplace_back(new test_solve_tri(GGML_TYPE_F32, {  6,  6, 2, 1 }, {  3,  6, 2, 1 }, true));
+    test_cases.emplace_back(new test_solve_tri(GGML_TYPE_F32, {  6,  6, 2, 1 }, {  3,  6, 2, 1 }, false));
+    // upper-triangular forward: fast-kernel range and the cuBLAS fallback range
+    test_cases.emplace_back(new test_solve_tri(GGML_TYPE_F32, { 17, 17, 2, 4 }, {  9, 17, 2, 4 }, false));
+    test_cases.emplace_back(new test_solve_tri(GGML_TYPE_F32, { 64, 64, 2, 2 }, { 32, 64, 2, 2 }, false));
+    test_cases.emplace_back(new test_solve_tri(GGML_TYPE_F32, { 64, 64, 4, 4 }, { 200, 64, 4, 4 }, false));
+    test_cases.emplace_back(new test_solve_tri(GGML_TYPE_F32, { 128, 128, 4, 2 }, { 32, 128, 4, 2 }, false));
     test_cases.emplace_back(new test_solve_tri(GGML_TYPE_F32, { 17, 17, 2, 4 }, { 9, 17, 2, 4 }));
     test_cases.emplace_back(new test_solve_tri(GGML_TYPE_F32, { 30, 30, 7, 1 }, { 8, 30, 7, 1 }));
     test_cases.emplace_back(new test_solve_tri(GGML_TYPE_F32, { 42, 42, 5, 2 }, { 10, 42, 5, 2 }));

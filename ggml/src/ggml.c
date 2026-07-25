@@ -6252,7 +6252,7 @@ struct ggml_tensor * ggml_solve_tri(
     GGML_ASSERT(a->type == GGML_TYPE_F32);
     GGML_ASSERT(b->type == GGML_TYPE_F32);
 
-    // A must be square and lower diagonal
+    // A must be square
     GGML_ASSERT(a->ne[0] == a->ne[1]);
     // B must have same outer dimension as A
     GGML_ASSERT(a->ne[1] == b->ne[1]);
@@ -6264,9 +6264,13 @@ struct ggml_tensor * ggml_solve_tri(
     GGML_ASSERT(ggml_is_contiguous(a));
     GGML_ASSERT(ggml_is_contiguous(b));
 
-    GGML_ASSERT(lower && left && !uni); // TODO: support other variants
+    GGML_ASSERT(left && !uni); // TODO: support right-hand-side and unit-diagonal variants
 
     struct ggml_tensor * result = ggml_new_tensor_4d(ctx, GGML_TYPE_F32, b->ne[0], b->ne[1], b->ne[2], b->ne[3]);
+
+    ggml_set_op_params_i32(result, 0, (int32_t) left);
+    ggml_set_op_params_i32(result, 1, (int32_t) lower);
+    ggml_set_op_params_i32(result, 2, (int32_t) uni);
 
     result->op     = GGML_OP_SOLVE_TRI;
     result->src[0] = a;
@@ -6613,6 +6617,28 @@ static void ggml_compute_backward(
                 // forward zeros the masked triangle: dst = mask ? src : 0 -> grad passes through the same mask
                 const enum ggml_tri_type ttype = (enum ggml_tri_type) ggml_get_op_params_i32(tensor, 0);
                 ggml_add_or_set(ctx, cgraph, isrc0, ggml_tri(ctx, ggml_cont(ctx, grad), ttype));
+            }
+        } break;
+        case GGML_OP_SOLVE_TRI: {
+            // forward: X = A^-1 B, with A triangular (left side, non-unit diagonal)
+            // backward: grad_B = A^-T grad_X                     -> a solve against A transposed
+            //           grad_A = -grad_B X^T, masked to the triangle A actually occupies
+            // transposing A flips which triangle is populated, so the adjoint solve is the other variant
+            const bool lower = ggml_get_op_params_i32(tensor, 1) != 0;
+
+            struct ggml_tensor * at = ggml_cont(ctx, ggml_transpose(ctx, src0));
+            struct ggml_tensor * gb = ggml_solve_tri(ctx, at, ggml_cont(ctx, grad), true, !lower, false);
+
+            if (src1_needs_grads) {
+                ggml_add_or_set(ctx, cgraph, isrc1, gb);
+            }
+
+            if (src0_needs_grads) {
+                // ne0 is the column index, so mul_mat(X, grad_B)[j,i] = sum_t X[t,j] grad_B[t,i] = (grad_B X^T)[i,j]
+                struct ggml_tensor * ga = ggml_neg(ctx, ggml_mul_mat(ctx, tensor, gb));
+                // the opposite triangle is never read by the forward pass, so it takes no gradient
+                ggml_add_or_set(ctx, cgraph, isrc0,
+                    ggml_tri(ctx, ga, lower ? GGML_TRI_TYPE_LOWER_DIAG : GGML_TRI_TYPE_UPPER_DIAG));
             }
         } break;
         case GGML_OP_PAD: {

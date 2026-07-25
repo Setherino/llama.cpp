@@ -10686,8 +10686,10 @@ void ggml_compute_forward_gla(
 }
 
 static void ggml_compute_forward_solve_tri_f32(const struct ggml_compute_params * params, struct ggml_tensor * dst) {
-    const struct ggml_tensor * src0 = dst->src[0];  // A (lower triangular)
+    const struct ggml_tensor * src0 = dst->src[0];  // A (triangular)
     const struct ggml_tensor * src1 = dst->src[1];  // B (RHS)
+
+    const bool lower = ggml_get_op_params_i32(dst, 1) != 0;
 
     GGML_TENSOR_BINARY_OP_LOCALS;
 
@@ -10730,16 +10732,32 @@ static void ggml_compute_forward_solve_tri_f32(const struct ggml_compute_params 
 
         float * X_batch = X + i02 * nb2 / sizeof(float) + i03 * nb3 / sizeof(float);
 
-        for (int64_t i00 = 0; i00 < n; ++i00) {
-            float sum = 0.0f;
-            for (int64_t t = 0; t < i00; ++t) {
-                sum += A_batch[i00 * n + t] * X_batch[t * k + i01];
+        if (lower) {
+            // forward substitution
+            for (int64_t i00 = 0; i00 < n; ++i00) {
+                float sum = 0.0f;
+                for (int64_t t = 0; t < i00; ++t) {
+                    sum += A_batch[i00 * n + t] * X_batch[t * k + i01];
+                }
+
+                const float diag = A_batch[i00 * n + i00];
+                assert(diag != 0.0f && "Zero diagonal in triangular matrix");
+
+                X_batch[i00 * k + i01] = (B_batch[i00 * k + i01] - sum) / diag;
             }
+        } else {
+            // back substitution
+            for (int64_t i00 = n - 1; i00 >= 0; --i00) {
+                float sum = 0.0f;
+                for (int64_t t = i00 + 1; t < n; ++t) {
+                    sum += A_batch[i00 * n + t] * X_batch[t * k + i01];
+                }
 
-            const float diag = A_batch[i00 * n + i00];
-            assert(diag != 0.0f && "Zero diagonal in triangular matrix");
+                const float diag = A_batch[i00 * n + i00];
+                assert(diag != 0.0f && "Zero diagonal in triangular matrix");
 
-            X_batch[i00 * k + i01] = (B_batch[i00 * k + i01] - sum) / diag;
+                X_batch[i00 * k + i01] = (B_batch[i00 * k + i01] - sum) / diag;
+            }
         }
     }
 }
