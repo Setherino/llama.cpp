@@ -4449,13 +4449,15 @@ struct ggml_tensor * ggml_rope_multi_back(
 }
 // ggml_clamp
 
-struct ggml_tensor * ggml_clamp(
+static struct ggml_tensor * ggml_clamp_impl(
         struct ggml_context * ctx,
         struct ggml_tensor  * a,
         float                 min,
-        float                 max) {
-    // TODO: when implement backward, fix this:
-    struct ggml_tensor * result = ggml_view_tensor(ctx, a);
+        float                 max,
+        bool                  inplace) {
+    // The non-in-place form is what a training graph needs: the backward pass has to know where
+    // the clamp was active, and an in-place forward overwrites exactly that information.
+    struct ggml_tensor * result = inplace ? ggml_view_tensor(ctx, a) : ggml_dup_tensor(ctx, a);
 
     float params[] = { min, max };
     ggml_set_op_params(result, params, sizeof(params));
@@ -4464,6 +4466,22 @@ struct ggml_tensor * ggml_clamp(
     result->src[0] = a;
 
     return result;
+}
+
+struct ggml_tensor * ggml_clamp(
+        struct ggml_context * ctx,
+        struct ggml_tensor  * a,
+        float                 min,
+        float                 max) {
+    return ggml_clamp_impl(ctx, a, min, max, false);
+}
+
+struct ggml_tensor * ggml_clamp_inplace(
+        struct ggml_context * ctx,
+        struct ggml_tensor  * a,
+        float                 min,
+        float                 max) {
+    return ggml_clamp_impl(ctx, a, min, max, true);
 }
 
 static int64_t ggml_calc_conv_output_size(int64_t ins, int64_t ks, int s, int p, int d) {
@@ -6476,6 +6494,17 @@ static void ggml_sub_or_set(
     ggml_build_forward_expand(cgraph, cgraph->grads[isrc]);
 }
 
+// GGML_BACKWARD_TRACE=1 logs each node as its backward is built. Aborts inside a backward case
+// otherwise surface only as a stack frame in libggml, with no indication of which node it was.
+static bool ggml_backward_trace_enabled(void) {
+    static int enabled = -1;
+    if (enabled < 0) {
+        const char * s = getenv("GGML_BACKWARD_TRACE");
+        enabled = (s && s[0] && s[0] != '0') ? 1 : 0;
+    }
+    return enabled == 1;
+}
+
 static void ggml_compute_backward(
         struct ggml_context * ctx, struct ggml_cgraph * cgraph, int i, const bool * grads_needed) {
     struct ggml_tensor * tensor = cgraph->nodes[i];
@@ -6495,6 +6524,11 @@ static void ggml_compute_backward(
     const bool src0_needs_grads = src0 && isrc0 != GGML_HASHSET_FULL && ggml_bitset_get(hash_set->used, isrc0) && grads_needed[isrc0];
     const bool src1_needs_grads = src1 && isrc1 != GGML_HASHSET_FULL && ggml_bitset_get(hash_set->used, isrc1) && grads_needed[isrc1];
     const bool src2_needs_grads = src2 && isrc2 != GGML_HASHSET_FULL && ggml_bitset_get(hash_set->used, isrc2) && grads_needed[isrc2];
+
+    if (ggml_backward_trace_enabled()) {
+        GGML_LOG_ERROR("bw: op=%s name='%s' grad_contig=%d start\n",
+            ggml_op_name(tensor->op), tensor->name, (int) ggml_is_contiguous(grad));
+    }
 
     switch (tensor->op) {
         case GGML_OP_DUP: {
@@ -6544,7 +6578,11 @@ static void ggml_compute_backward(
                 ggml_add_or_set(ctx, cgraph, isrc0, grad);
             }
             if (src1_needs_grads) {
-                ggml_sub_or_set(ctx, cgraph, isrc1, grad);
+                struct ggml_tensor * tmp = grad;
+                if (!ggml_are_same_shape(src0, src1)) {
+                    tmp = ggml_repeat_back(ctx, tmp, src1);
+                }
+                ggml_sub_or_set(ctx, cgraph, isrc1, tmp);
             }
         } break;
         case GGML_OP_MUL: {
@@ -6564,7 +6602,12 @@ static void ggml_compute_backward(
                 ggml_add_or_set(ctx, cgraph, isrc0, ggml_div(ctx, grad, src1));
             }
             if (src1_needs_grads) {
-                ggml_sub_or_set(ctx, cgraph, isrc1, ggml_mul(ctx, grad, ggml_div(ctx, tensor, src1)));
+                // d/db (a/b) = -a/b^2, written as -(a/b)/b so the forward result can be reused
+                struct ggml_tensor * tmp = ggml_mul(ctx, grad, ggml_div(ctx, tensor, src1));
+                if (!ggml_are_same_shape(src0, src1)) {
+                    tmp = ggml_repeat_back(ctx, tmp, src1);
+                }
+                ggml_sub_or_set(ctx, cgraph, isrc1, tmp);
             }
         } break;
         case GGML_OP_SQR: {
@@ -6639,6 +6682,31 @@ static void ggml_compute_backward(
                 // the opposite triangle is never read by the forward pass, so it takes no gradient
                 ggml_add_or_set(ctx, cgraph, isrc0,
                     ggml_tri(ctx, ga, lower ? GGML_TRI_TYPE_LOWER_DIAG : GGML_TRI_TYPE_UPPER_DIAG));
+            }
+        } break;
+        case GGML_OP_CLAMP: {
+            if (src0_needs_grads) {
+                // forward: y = min(max(x, lo), hi). The gradient passes through untouched where x
+                // was strictly inside the interval and is zero where the clamp was active. An
+                // infinite bound never clamps, so that side needs no mask at all -- which also
+                // keeps infinities out of the arithmetic.
+                float lo, hi;
+                memcpy(&lo, (const float *) tensor->op_params + 0, sizeof(float));
+                memcpy(&hi, (const float *) tensor->op_params + 1, sizeof(float));
+
+                // ggml_scale_bias needs a padded-1d source; src0 may be a strided view
+                struct ggml_tensor * x = ggml_is_contiguous(src0) ? src0 : ggml_cont(ctx, src0);
+
+                struct ggml_tensor * mask = NULL;
+                if (isfinite(lo)) {
+                    mask = ggml_step(ctx, ggml_scale_bias(ctx, x, 1.0f, -lo));
+                }
+                if (isfinite(hi)) {
+                    struct ggml_tensor * below = ggml_step(ctx, ggml_scale_bias(ctx, x, -1.0f, hi));
+                    mask = mask ? ggml_mul(ctx, mask, below) : below;
+                }
+
+                ggml_add_or_set(ctx, cgraph, isrc0, mask ? ggml_mul(ctx, grad, mask) : grad);
             }
         } break;
         case GGML_OP_SSM_CONV: {
@@ -6730,7 +6798,8 @@ static void ggml_compute_backward(
         } break;
         case GGML_OP_MEAN: {
             if (src0_needs_grads) {
-                ggml_add1_or_set(ctx, cgraph, isrc0, ggml_scale_impl(ctx, grad, 1.0f/src0->ne[0], 0.0, false));
+                struct ggml_tensor * g = ggml_is_contiguous(grad) ? grad : ggml_cont(ctx, grad);
+                ggml_add1_or_set(ctx, cgraph, isrc0, ggml_scale_impl(ctx, g, 1.0f/src0->ne[0], 0.0, false));
             }
         } break;
         case GGML_OP_REPEAT: {
@@ -6831,7 +6900,10 @@ static void ggml_compute_backward(
             if (src0_needs_grads) {
                 float s;
                 memcpy(&s, tensor->op_params, sizeof(float));
-                ggml_add_or_set(ctx, cgraph, isrc0, ggml_scale_impl(ctx, grad, s, 0.0, false));
+                // grad can be a view recorded by a PERMUTE/TRANSPOSE backward; ggml_scale needs
+                // a padded-1d source
+                struct ggml_tensor * g = ggml_is_contiguous(grad) ? grad : ggml_cont(ctx, grad);
+                ggml_add_or_set(ctx, cgraph, isrc0, ggml_scale_impl(ctx, g, s, 0.0, false));
             }
         } break;
         case GGML_OP_SET: {
@@ -6948,7 +7020,8 @@ static void ggml_compute_backward(
                     // This is exact when src0's producer is frozen (the router during LoRA
                     // fine-tuning); training through the gather would need a batched
                     // get_rows_back.
-                    ggml_add_or_set(ctx, cgraph, isrc0, ggml_scale(ctx, src0, 0.0f));
+                    struct ggml_tensor * z = ggml_is_contiguous(src0) ? src0 : ggml_cont(ctx, src0);
+                    ggml_add_or_set(ctx, cgraph, isrc0, ggml_scale(ctx, z, 0.0f));
                 }
             }
             if (src1_needs_grads) {
@@ -7134,6 +7207,10 @@ static void ggml_compute_backward(
         default: {
             GGML_ABORT("%s: unsupported ggml op for backward pass: %s\n", __func__, ggml_op_name(tensor->op));
         } //break;
+    }
+
+    if (ggml_backward_trace_enabled()) {
+        GGML_LOG_ERROR("bw: op=%s name='%s' done\n", ggml_op_name(tensor->op), tensor->name);
     }
 
     GGML_ASSERT(!src0_needs_grads || ggml_are_same_shape(src0, cgraph->grads[isrc0]));
@@ -7322,9 +7399,16 @@ void ggml_build_backward_expand(
         // inplace operations are currently not supported.
         // SET_ROWS returns a view of its destination (a scatter-write); its backward
         // is a plain gather (see ggml_compute_backward), so it is safe here.
-        GGML_ASSERT(!node->view_src || node->op == GGML_OP_CPY || node->op == GGML_OP_VIEW ||
+        const bool view_ok = !node->view_src || node->op == GGML_OP_CPY || node->op == GGML_OP_VIEW ||
             node->op == GGML_OP_RESHAPE || node->op == GGML_OP_PERMUTE || node->op == GGML_OP_TRANSPOSE ||
-            node->op == GGML_OP_SET_ROWS);
+            node->op == GGML_OP_SET_ROWS;
+        if (!view_ok) {
+            // Name the node: hunting an in-place op down from the bare assert means bisecting the
+            // whole model graph by hand.
+            GGML_LOG_ERROR("%s: in-place node on the gradient path: op=%s name='%s' view_src='%s'\n",
+                __func__, ggml_op_name(node->op), node->name, node->view_src->name);
+        }
+        GGML_ASSERT(view_ok);
 
         const size_t ihash = ggml_hash_find(&cgraph->visited_hash_set, node);
         GGML_ASSERT(ihash != GGML_HASHSET_FULL);

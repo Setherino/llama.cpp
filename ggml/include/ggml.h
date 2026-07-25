@@ -2004,8 +2004,14 @@ extern "C" {
 
 
     // clamp
-    // in-place, returns view(a)
     GGML_API struct ggml_tensor * ggml_clamp(
+            struct ggml_context * ctx,
+            struct ggml_tensor  * a,
+            float                 min,
+            float                 max);
+
+    // in-place, returns view(a); not usable on a gradient path
+    GGML_API struct ggml_tensor * ggml_clamp_inplace(
             struct ggml_context * ctx,
             struct ggml_tensor  * a,
             float                 min,

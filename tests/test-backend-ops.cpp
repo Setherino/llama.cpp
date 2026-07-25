@@ -3128,8 +3128,10 @@ struct test_bin_bcast : public test_case {
             ggml_set_name(b[i], (std::string("b") + std::to_string(i)).c_str());
         }
 
-        // The backward pass supports broadcasting only for GGML_ADD:
-        const bool grad_supported = op == ggml_add && ggml_are_same_shape(a, b[0]) && nf == 1 && !perm1;
+        // add/sub/mul/div all fold a broadcast gradient back onto src1. src_overlap aliases b onto
+        // a, and perm1 makes b a view, neither of which can be a parameter.
+        const bool grad_supported = (op == ggml_add || op == ggml_sub || op == ggml_mul || op == ggml_div) &&
+                                    nf == 1 && !perm1 && !src_overlap;
         if (grad_supported) {
             ggml_set_param(a);
             ggml_set_param(b[0]);
@@ -4730,6 +4732,7 @@ struct test_clamp : public test_case {
 
     ggml_tensor * build_graph(ggml_context * ctx) override {
         ggml_tensor * a = ggml_new_tensor(ctx, type, 4, ne.data());
+        ggml_set_param(a);
         ggml_set_name(a, "a");
 
         ggml_tensor * out = ggml_clamp(ctx, a, min, max);
