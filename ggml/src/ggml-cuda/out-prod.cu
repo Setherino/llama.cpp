@@ -23,6 +23,14 @@ void ggml_cuda_out_prod(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
     GGML_ASSERT(ne2 == src1->ne[2]);
     GGML_ASSERT(ne3 == src1->ne[3]);
 
+    // A graph can legitimately contain zero-sized tensors -- llama.cpp builds recurrent-state
+    // views as `view_1d(states, state_size*(rs_zero >= 0), ...)`, which collapses to length zero
+    // when there is no state to clear. There is no work to do, and hipBLAS rejects a GEMM with a
+    // zero extent outright (CUBLAS_STATUS_INVALID_VALUE) rather than treating it as a no-op.
+    if (ne0 == 0 || ne1 == 0 || ne01 == 0 || ne2 == 0 || ne3 == 0) {
+        return;
+    }
+
     const float * src1_d = (const float *) src1->data;
     float       *  dst_d = (float       *)  dst->data;
 
@@ -62,6 +70,20 @@ void ggml_cuda_out_prod(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
     const bool src1_T = ggml_is_transposed(src1);
     const cublasOperation_t src1_cublas_op =  src1_T ? CUBLAS_OP_N : CUBLAS_OP_T;
     const int64_t           ldb            = (src1_T ?        nb10 :        nb11) /  sizeof(float);
+
+    // A stride whose extent is 1 carries no information, and ggml is free to leave it at the
+    // element size -- so ldb can come out below the minimum cuBLAS requires (it rejects that with
+    // CUBLAS_STATUS_INVALID_VALUE rather than ignoring it). With a single row or column there is
+    // nothing to stride between, so raising the value cannot change the result. The same reasoning
+    // covers lda and ldc. ggml_is_transposed cannot see this case either: it compares nb[0] against
+    // nb[1], which are equal when the extent is 1.
+    const int64_t lda_min = ne0;                 // op(A) is m x k, A not transposed
+    const int64_t ldb_min = src1_T ? ne01 : ne1; // op(B) is k x n; B transposed unless src1_T
+    const int64_t ldc_min = ne0;                 // C is m x n
+
+    const int64_t lda_c = lda > lda_min ? lda : lda_min;
+    const int64_t ldb_c = ldb > ldb_min ? ldb : ldb_min;
+    const int64_t ldc_c = ldc > ldc_min ? ldc : ldc_min;
     GGML_ASSERT(                             (src1_T ?        nb11 :        nb10) == sizeof(float));
 
     // data strides in dimensions 2/3 (s02/s03 for src0 are set above)
@@ -82,9 +104,9 @@ void ggml_cuda_out_prod(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
             CUBLAS_CHECK(
                 cublasSgemmStridedBatched(handle, CUBLAS_OP_N, src1_cublas_op,
                         ne0, ne1, ne01,
-                        &alpha, src0_d + (i3/dps3)*s03, lda, s02,
-                                src1_d +  i3     *s13, ldb, s12,
-                        &beta,  dst_d  +  i3     *s3,  ldc, s2,
+                        &alpha, src0_d + (i3/dps3)*s03, lda_c, s02,
+                                src1_d +  i3     *s13, ldb_c, s12,
+                        &beta,  dst_d  +  i3     *s3,  ldc_c, s2,
                         batch_count));
         }
     } else {
@@ -95,9 +117,9 @@ void ggml_cuda_out_prod(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
                 CUBLAS_CHECK(
                     cublasSgemm(handle, CUBLAS_OP_N, src1_cublas_op,
                             ne0, ne1, ne01,
-                            &alpha, src0_d + (i3/dps3)*s03 + (i2/dps2)*s02, lda,
-                                    src1_d +  i3      *s13 +  i2      *s12, ldb,
-                            &beta,  dst_d  +  i3      *s3  +  i2      *s2,  ldc));
+                            &alpha, src0_d + (i3/dps3)*s03 + (i2/dps2)*s02, lda_c,
+                                    src1_d +  i3      *s13 +  i2      *s12, ldb_c,
+                            &beta,  dst_d  +  i3      *s3  +  i2      *s2,  ldc_c));
             }
         }
     }
