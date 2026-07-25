@@ -6641,6 +6641,50 @@ static void ggml_compute_backward(
                     ggml_tri(ctx, ga, lower ? GGML_TRI_TYPE_LOWER_DIAG : GGML_TRI_TYPE_UPPER_DIAG));
             }
         } break;
+        case GGML_OP_SSM_CONV: {
+            // forward: dst[i1,i2,i3] = sum_{i0 < nc} sx[i2+i0, i1, i3] * c[i0, i1]
+            //   a causal depthwise correlation over a window sx has already been padded for.
+            //   sx: [nc-1+n_t, nr, n_s]   c: [nc, nr]   dst: [nr, n_t, n_s]
+            const int64_t nc  = src1->ne[0];    // d_conv
+            const int64_t nr  = src1->ne[1];    // d_inner
+            const int64_t n_t = tensor->ne[1];  // tokens per sequence
+            const int64_t n_s = tensor->ne[2];  // sequences
+
+            // grad carries dst's layout, which puts the channel on ne0. Both gradients below want
+            // the channel on ne1 so it lines up with sx, so transpose once and share it.
+            struct ggml_tensor * gt = ggml_cont(ctx, ggml_transpose(ctx, grad)); // [n_t, nr, n_s]
+
+            if (src0_needs_grads) {
+                // grad_sx[j,i1,i3] = sum_{i0} c[i0,i1] * grad[i1, j-i0, i3]: the output gradient
+                // scaled per channel by each tap, accumulated back at that tap's shift.
+                struct ggml_tensor * gsx = ggml_fill(ctx, src0, 0.0f);
+                for (int64_t i0 = 0; i0 < nc; ++i0) {
+                    // c[i0, :] shaped [1, nr, 1, 1] so it broadcasts over tokens and sequences
+                    struct ggml_tensor * ci = ggml_cont(ctx, ggml_view_4d(ctx, src1, 1, nr, 1, 1,
+                        src1->nb[1], src1->nb[1]*nr, src1->nb[1]*nr, i0*src1->nb[0]));
+                    struct ggml_tensor * term = ggml_mul(ctx, gt, ci); // [n_t, nr, n_s]
+                    gsx = ggml_acc(ctx, gsx, term, gsx->nb[1], gsx->nb[2], gsx->nb[3], i0*gsx->nb[0]);
+                }
+                ggml_add_or_set(ctx, cgraph, isrc0, gsx);
+            }
+
+            if (src1_needs_grads) {
+                // grad_c[i0,i1] = sum_{i2,i3} grad[i1,i2,i3] * sx[i2+i0, i1, i3]
+                struct ggml_tensor * gc = ggml_fill(ctx, src1, 0.0f);
+                for (int64_t i0 = 0; i0 < nc; ++i0) {
+                    // the slice of sx that tap i0 sees across all output tokens
+                    struct ggml_tensor * sxw = ggml_cont(ctx, ggml_view_4d(ctx, src0, n_t, nr, n_s, 1,
+                        src0->nb[1], src0->nb[2], src0->nb[3], i0*src0->nb[0]));
+                    struct ggml_tensor * p  = ggml_mul(ctx, gt, sxw);  // [n_t, nr, n_s]
+                    struct ggml_tensor * st = ggml_sum_rows(ctx, p);   // [1, nr, n_s] - sums tokens
+                    // fold the sequence axis onto ne0 and reduce again to get [1, nr]
+                    struct ggml_tensor * s2 = ggml_sum_rows(ctx, ggml_cont(ctx,
+                        ggml_transpose(ctx, ggml_reshape_2d(ctx, st, nr, n_s))));
+                    gc = ggml_acc(ctx, gc, s2, gc->nb[1], gc->nb[2], gc->nb[3], i0*gc->nb[0]);
+                }
+                ggml_add_or_set(ctx, cgraph, isrc1, gc);
+            }
+        } break;
         case GGML_OP_PAD: {
             if (src0_needs_grads) {
                 // forward pads with zeros; grad of the original region is a crop of grad

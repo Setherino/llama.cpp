@@ -3747,9 +3747,27 @@ struct test_ssm_conv : public test_case {
             std::array<int64_t, 4> ne_b = {3, 3, 1, 1})
         : type(type), ne_a(ne_a), ne_b(ne_b) {}
 
+    bool grad_precise() override {
+        return true;
+    }
+
+    float grad_eps() override {
+        // The op is bilinear, so perturbing one element of either input moves the loss exactly
+        // linearly and a central difference is exact for any step size. The loss is a sum over
+        // d_inner*n_t*n_s terms though, and at the default step the F32 cancellation in
+        // f(x+h) - f(x-h) dominates the result. A large step pushes that noise back down.
+        return 4.0f;
+    }
+
     ggml_tensor * build_graph(ggml_context * ctx) override {
         ggml_tensor * a   = ggml_new_tensor(ctx, type, 4, ne_a.data());
+        ggml_set_param(a);
+        ggml_set_name(a, "a");
+
         ggml_tensor * b   = ggml_new_tensor(ctx, type, 4, ne_b.data());
+        ggml_set_param(b);
+        ggml_set_name(b, "b");
+
         ggml_tensor * out = ggml_ssm_conv(ctx, a, b);
         return out;
     }
@@ -8464,6 +8482,16 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
             }
         }
     }
+    // small enough for the finite-difference gradient check to run (the d_inner sweep below is
+    // far past grad_nmax, so without these the backward would never be exercised)
+    test_cases.emplace_back(new test_ssm_conv(GGML_TYPE_F32, {  7, 4, 2, 1}, { 3, 4, 1, 1 }));
+    test_cases.emplace_back(new test_ssm_conv(GGML_TYPE_F32, {  9, 3, 1, 1}, { 4, 3, 1, 1 }));
+    test_cases.emplace_back(new test_ssm_conv(GGML_TYPE_F32, { 12, 5, 3, 1}, { 4, 5, 1, 1 }));
+    test_cases.emplace_back(new test_ssm_conv(GGML_TYPE_F32, {  4, 6, 2, 1}, { 4, 6, 1, 1 })); // n_t == 1
+    // the CUDA forward needs d_inner % 128 == 0, so these are the smallest shapes that can
+    // gradient-check on a GPU backend rather than falling out as unsupported
+    test_cases.emplace_back(new test_ssm_conv(GGML_TYPE_F32, { 4, 128, 1, 1}, { 3, 128, 1, 1 }));
+    test_cases.emplace_back(new test_ssm_conv(GGML_TYPE_F32, { 6, 128, 2, 1}, { 4, 128, 1, 1 }));
     for (int64_t d_conv : {3, 4, 9}) {
         for (int64_t d_inner: {1024, 1536, 2048}) {
             test_cases.emplace_back(new test_ssm_conv(GGML_TYPE_F32, {d_conv, d_inner, 1, 1}, {d_conv, d_inner, 1, 1}));
