@@ -104,7 +104,7 @@ struct server_context {
     // begin an interleaved LoRA training run on a second context sharing the model.
     bool train_start(const std::string & jsonl_path,
                      const std::string & lora_init_path,
-                     int epochs, float lr, int n_ctx_train,
+                     int epochs, float lr, int n_ctx_train, int step_gap_ms,
                      std::string & err);
     void train_stop();
     bool train_save(const std::string & path, std::string & err);

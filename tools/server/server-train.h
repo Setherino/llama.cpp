@@ -44,6 +44,7 @@ struct server_trainer {
                        int   epochs,
                        float lr,
                        int   n_ctx_train,
+                       int   step_gap_ms,
                        std::string & err);
 
     // request the current run to stop after the in-flight step. no-op if idle.
@@ -58,7 +59,11 @@ struct server_trainer {
     // ---- called ONLY from the server main loop thread ----
 
     // service pending control requests and, if running, run ONE training window.
-    void maybe_step();
+    // serving_busy = true means a serving slot is mid-request; when busy the
+    // trainer yields, running a step only after giving serving a wall-clock gap
+    // (step_gap_ms). When idle it trains at full speed. This keeps serving flowing
+    // (bounded added latency) instead of the backend being monopolised by training.
+    void maybe_step(bool serving_busy);
 
     // true while the main loop should keep spinning to make training progress.
     bool is_active() const { return active.load(std::memory_order_relaxed); }
@@ -85,6 +90,8 @@ private:
     lr_opt                lr;               // learning-rate schedule (get_opt_pars_ud)
 
     int   n_ctx_train  = 512;
+    int   step_gap_ms  = 300;       // min wall-clock serving window between steps when busy
+    int64_t last_step_end_ms = 0;   // ggml_time_ms() when the last training step finished
     int64_t n_windows  = 0;
     int64_t step_in_epoch = 0;
 
@@ -104,6 +111,7 @@ private:
     int         req_epochs = 2;
     float       req_lr     = 1e-4f;
     int         req_n_ctx  = 512;
+    int         req_step_gap = 300;
     std::string req_save_path;
     std::string last_save_path;
     // published status numbers

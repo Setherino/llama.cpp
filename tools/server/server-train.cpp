@@ -40,7 +40,7 @@ server_trainer::~server_trainer() {
 
 bool server_trainer::request_start(const std::string & jsonl_path,
                                    const std::string & lora_init_path,
-                                   int epochs, float lr_value, int n_ctx, std::string & err) {
+                                   int epochs, float lr_value, int n_ctx, int gap_ms, std::string & err) {
     std::lock_guard<std::mutex> lock(mtx);
     if (state == TRAIN_RUNNING || pending_start) {
         err = "a training run is already active";
@@ -61,6 +61,7 @@ bool server_trainer::request_start(const std::string & jsonl_path,
     req_epochs    = epochs   > 0 ? epochs   : 2;
     req_lr        = lr_value > 0 ? lr_value : 1e-4f;
     req_n_ctx     = n_ctx    > 0 ? n_ctx    : 512;
+    req_step_gap  = gap_ms  >= 0 ? gap_ms   : 300;
     message       = "start requested";
     return true;
 }
@@ -126,23 +127,24 @@ void server_trainer::set_state(train_state s, const std::string & msg) {
     message = msg;
 }
 
-void server_trainer::maybe_step() {
+void server_trainer::maybe_step(bool serving_busy) {
     // 1) consume pending control requests (brief lock, no compute under lock)
     bool do_start = false, do_stop = false, do_save_now = false;
-    std::string start_jsonl, start_lora; int start_epochs = 2; float start_lr = 1e-4f; int start_ctx = 512;
+    std::string start_jsonl, start_lora; int start_epochs = 2; float start_lr = 1e-4f; int start_ctx = 512; int start_gap = 300;
     std::string save_path;
     {
         std::lock_guard<std::mutex> lock(mtx);
         if (pending_start) {
             do_start = true; pending_start = false;
             start_jsonl = req_jsonl; start_lora = req_lora_init;
-            start_epochs = req_epochs; start_lr = req_lr; start_ctx = req_n_ctx;
+            start_epochs = req_epochs; start_lr = req_lr; start_ctx = req_n_ctx; start_gap = req_step_gap;
         }
         if (pending_stop) { do_stop = true; pending_stop = false; }
         if (pending_save) { do_save_now = true; pending_save = false; save_path = req_save_path; }
     }
 
     if (do_start) {
+        step_gap_ms = start_gap;
         std::string err;
         if (!setup_run(start_jsonl, start_lora, start_epochs, start_lr, start_ctx, err)) {
             TRN_ERR("setup failed: %s\n", err.c_str());
@@ -162,9 +164,20 @@ void server_trainer::maybe_step() {
         TRN_INF("%s", "training stopped by request\n");
     }
 
-    // 2) if running, run ONE training window
+    // 2) if running, maybe run ONE training window. When a serving request is in
+    // flight, yield the backend: run a step only after serving has had step_gap_ms
+    // of wall-clock to itself since the last step. When serving is idle, train at
+    // full speed. This bounds the serving-latency hit to ~one training step.
     if (active.load(std::memory_order_relaxed)) {
-        do_step();
+        bool run_step = true;
+        if (serving_busy && step_gap_ms > 0) {
+            const int64_t now = ggml_time_ms();
+            run_step = (now - last_step_end_ms) >= step_gap_ms;
+        }
+        if (run_step) {
+            do_step();
+            last_step_end_ms = ggml_time_ms();
+        }
     }
 
     // 3) save if requested (after any step so it captures the latest weights)

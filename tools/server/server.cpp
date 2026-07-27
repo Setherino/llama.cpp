@@ -236,9 +236,10 @@ int llama_server(int argc, char ** argv) {
         const std::string lora  = body.value("lora_init_path", std::string(""));
         const int   epochs = body.value("epochs", 2);
         const float lr     = body.value("lr", 1e-4f);
-        const int   nctx   = body.value("n_ctx", 512);
+        const int   nctx   = body.value("n_ctx", 64);
+        const int   gap    = body.value("step_gap_ms", 300);
         std::string err;
-        const bool ok = ctx_server.train_start(jsonl, lora, epochs, lr, nctx, err);
+        const bool ok = ctx_server.train_start(jsonl, lora, epochs, lr, nctx, gap, err);
         auto res = std::make_unique<server_http_res>();
         res->status = ok ? 200 : 400;
         res->data = ok ? ctx_server.train_status().dump() : safe_json_to_str(json{{"error", err}});

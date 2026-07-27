@@ -1462,9 +1462,14 @@ private:
             update_slots();
             // M7.2: after serving the pending decode, run ONE interleaved training
             // step (no-op unless a training run is active). Same thread => the ggml
-            // backend is never driven concurrently.
+            // backend is never driven concurrently. Pass whether any slot is mid-
+            // request so the trainer yields the backend to keep serving flowing.
             if (trainer) {
-                trainer->maybe_step();
+                bool serving_busy = false;
+                for (auto & sl : slots) {
+                    if (sl.is_processing()) { serving_busy = true; break; }
+                }
+                trainer->maybe_step(serving_busy);
             }
         });
         // keep the loop ticking (skip the 1s idle wait) while training is active,
@@ -3999,10 +4004,10 @@ llama_context * server_context::get_llama_context() const {
 
 bool server_context::train_start(const std::string & jsonl_path,
                                  const std::string & lora_init_path,
-                                 int epochs, float lr, int n_ctx_train,
+                                 int epochs, float lr, int n_ctx_train, int step_gap_ms,
                                  std::string & err) {
     if (!impl->trainer) { err = "trainer unavailable"; return false; }
-    return impl->trainer->request_start(jsonl_path, lora_init_path, epochs, lr, n_ctx_train, err);
+    return impl->trainer->request_start(jsonl_path, lora_init_path, epochs, lr, n_ctx_train, step_gap_ms, err);
 }
 
 void server_context::train_stop() {
