@@ -5,6 +5,7 @@
 #include "server-task.h"
 #include "server-queue.h"
 #include "server-schema.h"
+#include "server-train.h"
 
 #include "build-info.h"
 #include "common.h"
@@ -863,6 +864,10 @@ public:
     server_queue    queue_tasks;
     server_response queue_results;
 
+    // M7.2: interleaved LoRA trainer sharing the ONE model weight copy with the
+    // serving context. Created at load, driven from the main loop via maybe_step().
+    std::unique_ptr<server_trainer> trainer;
+
     // note: chat_params must not be refreshed upon existing sleeping state
     server_chat_params chat_params;
 
@@ -934,6 +939,8 @@ private:
     int64_t t_last_load_progress_ms = 0;
 
     void destroy() {
+        trainer.reset(); // holds model_tgt/vocab pointers; drop before freeing model
+
         spec.reset();
         ctx_dft.reset();
         model_dft.reset();
@@ -1167,6 +1174,9 @@ private:
         vocab = llama_model_get_vocab(model_tgt);
 
         n_ctx = llama_n_ctx(ctx_tgt);
+
+        // M7.2: (re)create the interleaved trainer bound to the freshly loaded model.
+        trainer = std::make_unique<server_trainer>(model_tgt, params_base, vocab);
 
         add_bos_token = llama_vocab_get_add_bos(vocab);
 
@@ -1450,6 +1460,17 @@ private:
         });
         queue_tasks.on_update_slots([this]() {
             update_slots();
+            // M7.2: after serving the pending decode, run ONE interleaved training
+            // step (no-op unless a training run is active). Same thread => the ggml
+            // backend is never driven concurrently.
+            if (trainer) {
+                trainer->maybe_step();
+            }
+        });
+        // keep the loop ticking (skip the 1s idle wait) while training is active,
+        // so training progresses even with no serving traffic.
+        queue_tasks.on_should_spin([this]() {
+            return trainer && trainer->is_active();
         });
         queue_tasks.on_sleeping_state([this](bool sleeping) {
             handle_sleeping_state(sleeping);
@@ -3972,6 +3993,30 @@ void server_context::terminate() {
 
 llama_context * server_context::get_llama_context() const {
     return impl->ctx_tgt;
+}
+
+// ---- M7.2 training control surface ----
+
+bool server_context::train_start(const std::string & jsonl_path,
+                                 const std::string & lora_init_path,
+                                 int epochs, float lr, int n_ctx_train,
+                                 std::string & err) {
+    if (!impl->trainer) { err = "trainer unavailable"; return false; }
+    return impl->trainer->request_start(jsonl_path, lora_init_path, epochs, lr, n_ctx_train, err);
+}
+
+void server_context::train_stop() {
+    if (impl->trainer) impl->trainer->request_stop();
+}
+
+bool server_context::train_save(const std::string & path, std::string & err) {
+    if (!impl->trainer) { err = "trainer unavailable"; return false; }
+    return impl->trainer->request_save(path, err);
+}
+
+json server_context::train_status() const {
+    if (!impl->trainer) return json{{"state", "unavailable"}};
+    return impl->trainer->status_json();
 }
 
 server_response_reader server_context::get_response_reader() {

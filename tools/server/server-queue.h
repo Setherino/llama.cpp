@@ -29,6 +29,9 @@ private:
     std::function<void(server_task &&)> callback_new_task;
     std::function<void(void)>           callback_update_slots;
     std::function<void(bool)>           callback_sleeping_state;
+    // returns true when the main loop should keep ticking even with no queued
+    // tasks (e.g. interleaved training wants to make progress). optional.
+    std::function<bool(void)>           callback_should_spin;
 
 public:
     // Add a new task to the end of the queue
@@ -93,6 +96,13 @@ public:
     // Register the function to be called when all slots data is ready to be processed
     void on_update_slots(std::function<void(void)> callback) {
         callback_update_slots = std::move(callback);
+    }
+
+    // Register a predicate that tells the loop to keep ticking (call update_slots
+    // again immediately) even when no tasks are queued. Used by interleaved
+    // training so a training step runs each iteration without a 1s idle wait.
+    void on_should_spin(std::function<bool(void)> callback) {
+        callback_should_spin = std::move(callback);
     }
 
     // Register callback for sleeping state change; multiple callbacks are allowed

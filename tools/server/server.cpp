@@ -227,6 +227,46 @@ int llama_server(int argc, char ** argv) {
     ctx_http.get ("/slots",                    ex_wrapper(routes.get_slots));
     ctx_http.post("/slots/:id_slot",           ex_wrapper(routes.post_slots));
 
+    // M7.2: interleaved serve+train control surface. One process, one model copy,
+    // a second (training) context sharing the weights; training steps interleave
+    // with serving on the main loop so serving never fully pauses.
+    ctx_http.post("/train/start", ex_wrapper([&ctx_server](const server_http_req & req) -> server_http_res_ptr {
+        json body = req.body.empty() ? json::object() : json::parse(req.body);
+        const std::string jsonl = body.value("jsonl_path", std::string(""));
+        const std::string lora  = body.value("lora_init_path", std::string(""));
+        const int   epochs = body.value("epochs", 2);
+        const float lr     = body.value("lr", 1e-4f);
+        const int   nctx   = body.value("n_ctx", 512);
+        std::string err;
+        const bool ok = ctx_server.train_start(jsonl, lora, epochs, lr, nctx, err);
+        auto res = std::make_unique<server_http_res>();
+        res->status = ok ? 200 : 400;
+        res->data = ok ? ctx_server.train_status().dump() : safe_json_to_str(json{{"error", err}});
+        return res;
+    }));
+    ctx_http.get("/train/status", ex_wrapper([&ctx_server](const server_http_req &) -> server_http_res_ptr {
+        auto res = std::make_unique<server_http_res>();
+        res->data = ctx_server.train_status().dump();
+        return res;
+    }));
+    ctx_http.post("/train/stop", ex_wrapper([&ctx_server](const server_http_req &) -> server_http_res_ptr {
+        ctx_server.train_stop();
+        auto res = std::make_unique<server_http_res>();
+        res->data = ctx_server.train_status().dump();
+        return res;
+    }));
+    ctx_http.post("/train/save", ex_wrapper([&ctx_server](const server_http_req & req) -> server_http_res_ptr {
+        json body = req.body.empty() ? json::object() : json::parse(req.body);
+        const std::string path = body.value("path", std::string(""));
+        std::string err;
+        const bool ok = ctx_server.train_save(path, err);
+        auto res = std::make_unique<server_http_res>();
+        res->status = ok ? 200 : 400;
+        res->data = ok ? safe_json_to_str(json{{"status","save_requested"},{"path",path}})
+                       : safe_json_to_str(json{{"error", err}});
+        return res;
+    }));
+
     // Google Cloud Platform (Vertex AI) compat
     ctx_http.register_gcp_compat();
 

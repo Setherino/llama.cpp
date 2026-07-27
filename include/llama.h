@@ -1585,6 +1585,15 @@ extern "C" {
             ggml_opt_epoch_callback   callback_train,
             ggml_opt_epoch_callback   callback_eval);
 
+    // run exactly ONE training window (dataset datapoint `idata`) on ctx and return.
+    // used to interleave a single fine-grained LoRA training step between serving
+    // decode steps on one thread (serve+train in a single process, one weight copy).
+    LLAMA_API void llama_opt_epoch_single(
+            struct llama_context    * lctx,
+            ggml_opt_dataset_t        dataset,
+            ggml_opt_result_t         result_train,
+            int64_t                   idata);
+
 #ifdef __cplusplus
 }
 #endif

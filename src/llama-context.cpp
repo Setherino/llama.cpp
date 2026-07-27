@@ -3479,6 +3479,27 @@ void llama_context::opt_epoch(
     llama_batch_free(batch);
 }
 
+void llama_context::opt_epoch_single(
+        ggml_opt_dataset_t dataset,
+        ggml_opt_result_t  result_train,
+        int64_t            idata) {
+    const uint32_t n_ctx   = this->n_ctx();
+    const uint32_t n_batch = std::min(cparams.n_batch, n_ctx);
+
+    const int64_t ndata = ggml_opt_dataset_ndata(dataset);
+    GGML_ASSERT(idata >= 0 && idata < ndata);
+
+    struct llama_batch batch = llama_batch_init(n_batch, 0, 1);
+    std::vector<llama_token>        tokens(n_ctx);
+    std::vector<llama_token> labels_sparse(n_ctx);
+
+    ggml_opt_dataset_get_batch_host(dataset, tokens.data(), n_ctx*sizeof(llama_token), labels_sparse.data(), idata);
+    opt_epoch_iter(dataset, result_train, tokens, labels_sparse, batch,
+        /*callback =*/ nullptr, /*train =*/ true, /*idata_in_loop =*/ 0, /*ndata_in_loop =*/ 1, ggml_time_us());
+
+    llama_batch_free(batch);
+}
+
 //
 // interface implementation
 //
@@ -4164,6 +4185,14 @@ void llama_opt_epoch(
         idata_split,
         callback_train,
         callback_eval);
+}
+
+void llama_opt_epoch_single(
+        struct llama_context * ctx,
+        ggml_opt_dataset_t     dataset,
+        ggml_opt_result_t      result_train,
+        int64_t                idata) {
+    ctx->opt_epoch_single(dataset, result_train, idata);
 }
 
 //

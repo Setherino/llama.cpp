@@ -204,6 +204,14 @@ struct llama_context {
             ggml_opt_epoch_callback callback_train,
             ggml_opt_epoch_callback callback_eval);
 
+    // run exactly ONE training window (dataset datapoint `idata`) and return.
+    // used by the serve+train server to interleave a single fine-grained training
+    // step between serving decode steps on the main thread.
+    void opt_epoch_single(
+            ggml_opt_dataset_t      dataset,
+            ggml_opt_result_t       result_train,
+            int64_t                 idata);
+
     void opt_epoch_iter(
             ggml_opt_dataset_t               dataset,
             ggml_opt_result_t                result,

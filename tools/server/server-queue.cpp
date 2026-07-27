@@ -174,6 +174,12 @@ void server_queue::start_loop(int64_t idle_sleep_ms) {
                 break; // go back to process new tasks or terminate
             }
 
+            // interleaved training wants to keep making progress: skip the idle
+            // wait and run another update_slots() (which runs one training step).
+            if (callback_should_spin && callback_should_spin()) {
+                break;
+            }
+
             // no tasks, check for sleeping state
             if (should_sleep()) {
                 QUE_INF("%s", "entering sleeping state\n");
