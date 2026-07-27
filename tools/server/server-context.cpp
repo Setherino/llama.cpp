@@ -1470,7 +1470,7 @@ private:
         // keep the loop ticking (skip the 1s idle wait) while training is active,
         // so training progresses even with no serving traffic.
         queue_tasks.on_should_spin([this]() {
-            return trainer && trainer->is_active();
+            return trainer && trainer->wants_tick();
         });
         queue_tasks.on_sleeping_state([this](bool sleeping) {
             handle_sleeping_state(sleeping);

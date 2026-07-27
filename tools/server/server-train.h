@@ -63,6 +63,11 @@ struct server_trainer {
     // true while the main loop should keep spinning to make training progress.
     bool is_active() const { return active.load(std::memory_order_relaxed); }
 
+    // true when the main loop should keep ticking: either training is active, or a
+    // control request (start/stop/save) is pending and needs servicing. This lets
+    // maybe_step() run even when the server is otherwise idle (no serving traffic).
+    bool wants_tick() const;
+
 private:
     enum train_state { TRAIN_IDLE, TRAIN_RUNNING, TRAIN_DONE, TRAIN_ERROR };
 

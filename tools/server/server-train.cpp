@@ -88,6 +88,11 @@ bool server_trainer::request_save(const std::string & path, std::string & err) {
     return true;
 }
 
+bool server_trainer::wants_tick() const {
+    std::lock_guard<std::mutex> lock(mtx);
+    return active.load(std::memory_order_relaxed) || pending_start || pending_stop || pending_save;
+}
+
 nlohmann::json server_trainer::status_json() const {
     std::lock_guard<std::mutex> lock(mtx);
     const char * s =
@@ -177,6 +182,8 @@ bool server_trainer::setup_run(const std::string & jsonl_path, const std::string
     cparams.n_batch         = n_ctx_train;
     cparams.n_ubatch        = n_ctx_train;   // one window == one optimizer step
     cparams.n_seq_max       = 1;
+    cparams.n_outputs_max   = n_ctx_train;   // training needs logits for EVERY token
+                                             // (server default is tiny -> would assert)
     cparams.type_k          = GGML_TYPE_F32; // OUT_PROD has no f16 path
     cparams.type_v          = GGML_TYPE_F32;
     cparams.flash_attn_type = LLAMA_FLASH_ATTN_TYPE_DISABLED; // FA has no backward
