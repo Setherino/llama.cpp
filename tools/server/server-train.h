@@ -73,6 +73,17 @@ struct server_trainer {
     // maybe_step() run even when the server is otherwise idle (no serving traffic).
     bool wants_tick() const;
 
+    // ---- M7.4: expose the in-process trained adapter to the SERVE path ----
+    // The trainer owns a llama_adapter_lora* (the SAME tensors it updates). The
+    // serve context mirrors this pointer into its lora list so the existing
+    // per-request-lora + /lora-adapters plumbing can serve it (per-request scale
+    // 1.0 = eval; default-scale flip = promote) with NO reload and NO 2nd copy.
+    // Call ONLY from the server main-loop thread (adapter is set/cleared there).
+    llama_adapter_lora * serve_adapter() const { return adapter; }
+    // the serve context stamps back the id it registered this adapter under so
+    // /train/status can report it (clients then eval/promote by that id).
+    void set_serve_id(int id) { serve_id.store(id, std::memory_order_relaxed); }
+
 private:
     enum train_state { TRAIN_IDLE, TRAIN_RUNNING, TRAIN_DONE, TRAIN_ERROR };
 
@@ -97,6 +108,10 @@ private:
 
     // active is read by is_active() on the main loop only, but also flipped there.
     std::atomic<bool> active{false};
+
+    // M7.4: index this adapter is registered under in the serve lora list
+    // (stamped by the serve context via set_serve_id; -1 = not servable yet).
+    std::atomic<int> serve_id{-1};
 
     // ---- control + status block (guarded by mtx) ----
     mutable std::mutex mtx;

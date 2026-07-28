@@ -868,6 +868,11 @@ public:
     // serving context. Created at load, driven from the main loop via maybe_step().
     std::unique_ptr<server_trainer> trainer;
 
+    // M7.4: bookkeeping for mirroring the trainer's in-process adapter into
+    // params_base.lora_adapters (kept as the trailing entry so its id is stable).
+    int                  trainer_lora_idx = -1;
+    llama_adapter_lora * trainer_lora_ptr = nullptr;
+
     // note: chat_params must not be refreshed upon existing sleeping state
     server_chat_params chat_params;
 
@@ -1470,6 +1475,9 @@ private:
                     if (sl.is_processing()) { serving_busy = true; break; }
                 }
                 trainer->maybe_step(serving_busy);
+                // M7.4: mirror the trainer's in-process adapter into the serve
+                // lora list so it is servable at a controllable scale (no reload).
+                sync_trainer_adapter();
             }
         });
         // keep the loop ticking (skip the 1s idle wait) while training is active,
@@ -1726,6 +1734,44 @@ private:
         }
 
         return res;
+    }
+
+    // M7.4: keep the in-process trained adapter servable. The trainer owns a
+    // llama_adapter_lora* (the tensors it is training). Mirror it as the trailing
+    // entry of params_base.lora_adapters so the existing per-request-lora and
+    // /lora-adapters paths can serve it: per-request scale 1.0 evaluates the
+    // candidate while base traffic (no lora / scale 0) stays base; a default-scale
+    // flip promotes it to all traffic. No save, no reload, no 2nd weight copy
+    // (it's a pointer). Safe because serving decodes and training steps are
+    // serialized on THIS (main-loop) thread, so the adapter is only ever read
+    // between training windows, never mid-optimizer-update.
+    void sync_trainer_adapter() {
+        if (!trainer) return;
+        llama_adapter_lora * a = trainer->serve_adapter();
+        if (a == trainer_lora_ptr) return;                 // already mirrored
+        auto & loras = params_base.lora_adapters;
+        if (a == nullptr) {                                // trainer dropped it
+            if (trainer_lora_idx >= 0 && trainer_lora_idx < (int) loras.size()) {
+                loras.erase(loras.begin() + trainer_lora_idx);
+            }
+            trainer_lora_idx = -1;
+            trainer_lora_ptr = nullptr;
+            trainer->set_serve_id(-1);
+            return;
+        }
+        if (trainer_lora_idx >= 0 && trainer_lora_idx < (int) loras.size()) {
+            loras[trainer_lora_idx].ptr   = a;             // new run replaced ptr
+            loras[trainer_lora_idx].scale = 0.0f;          // held back until promoted
+        } else {
+            common_adapter_lora_info info;
+            info.path  = "__server_trainer__";
+            info.scale = 0.0f;
+            info.ptr   = a;
+            loras.push_back(info);
+            trainer_lora_idx = (int) loras.size() - 1;
+        }
+        trainer_lora_ptr = a;
+        trainer->set_serve_id(trainer_lora_idx);
     }
 
     std::vector<common_adapter_lora_info> construct_lora_list(const std::map<int, float> & config) const {

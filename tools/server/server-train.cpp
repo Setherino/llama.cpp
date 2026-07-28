@@ -56,6 +56,14 @@ bool server_trainer::request_start(const std::string & jsonl_path,
     }
     pending_start = true;
     pending_stop  = false;
+    // M7.4: reflect the pending run in the published state IMMEDIATELY (under this
+    // same lock), so a GET /train/status issued right after POST /train/start never
+    // returns a STALE terminal state from a prior run (or the initial "idle"). This
+    // is what lets a client reliably poll start->running->done without racing setup.
+    state         = TRAIN_RUNNING;
+    st_step       = 0;
+    st_loss       = 0.0;
+    st_lora_b_l2  = 0.0;
     req_jsonl     = jsonl_path;
     req_lora_init = lora_init_path;
     req_epochs    = epochs   > 0 ? epochs   : 2;
@@ -110,6 +118,7 @@ nlohmann::json server_trainer::status_json() const {
         {"loss",       st_loss},
         {"lora_b_l2",  st_lora_b_l2},
         {"lr",         st_lr},
+        {"serve_id",   serve_id.load(std::memory_order_relaxed)},
         {"jsonl",      st_jsonl},
         {"lora_init",  st_lora_init},
         {"last_save",  last_save_path},
