@@ -45,6 +45,8 @@ struct server_trainer {
                        float lr,
                        int   n_ctx_train,
                        int   step_gap_ms,
+                       float wd,
+                       int   max_steps,
                        std::string & err);
 
     // request the current run to stop after the in-flight step. no-op if idle.
@@ -85,7 +87,7 @@ struct server_trainer {
     void set_serve_id(int id) { serve_id.store(id, std::memory_order_relaxed); }
 
 private:
-    enum train_state { TRAIN_IDLE, TRAIN_RUNNING, TRAIN_DONE, TRAIN_ERROR };
+    enum train_state { TRAIN_IDLE, TRAIN_RUNNING, TRAIN_DONE, TRAIN_ERROR, TRAIN_DIVERGED };
 
     // ---- borrowed (owned by server_context_impl) ----
     llama_model *         model = nullptr;
@@ -106,6 +108,18 @@ private:
     int64_t n_windows  = 0;
     int64_t step_in_epoch = 0;
 
+    // BUG1/BUG4: hard cap on total optimizer steps for the whole run (0 = bounded
+    // only by epochs*n_windows). Lets a huge corpus (tens of thousands of windows)
+    // finish in a tractable number of steps instead of running for days.
+    int64_t max_steps = 0;
+    // BUG3: shuffled visit order over [0, n_windows) so each epoch is proper SGD
+    // (not a single sequential sweep) and a max_steps subsample stays representative.
+    std::vector<int64_t> window_order;
+    // BUG3: divergence guard. Abort -> state=diverged if loss is non-finite or the
+    // adapter's lora_b L2 blows past this magnitude (a healthy LoRA settles in the
+    // single/low-double digits; linear runaway to hundreds/thousands means broken).
+    double divergence_l2 = 100.0;
+
     // active is read by is_active() on the main loop only, but also flipped there.
     std::atomic<bool> active{false};
 
@@ -124,9 +138,11 @@ private:
     std::string req_jsonl;
     std::string req_lora_init;
     int         req_epochs = 2;
-    float       req_lr     = 1e-4f;
+    float       req_lr     = 3e-5f;
     int         req_n_ctx  = 512;
     int         req_step_gap = 300;
+    float       req_wd     = 0.01f;
+    int         req_max_steps = 0;
     std::string req_save_path;
     std::string last_save_path;
     // published status numbers
@@ -141,7 +157,8 @@ private:
 
     // ---- helpers (main-loop thread only) ----
     bool   setup_run(const std::string & jsonl_path, const std::string & lora_init_path,
-                     int epochs, float lr_value, int n_ctx, std::string & err);
+                     int epochs, float lr_value, int n_ctx, float wd_value, int max_steps_value,
+                     std::string & err);
     void   teardown_run();
     void   do_step();
     void   do_save(const std::string & path);

@@ -235,11 +235,13 @@ int llama_server(int argc, char ** argv) {
         const std::string jsonl = body.value("jsonl_path", std::string(""));
         const std::string lora  = body.value("lora_init_path", std::string(""));
         const int   epochs = body.value("epochs", 2);
-        const float lr     = body.value("lr", 1e-4f);
+        const float lr     = body.value("lr", 3e-5f);        // BUG3: calmer default (was 1e-4, diverged)
         const int   nctx   = body.value("n_ctx", 64);
         const int   gap    = body.value("step_gap_ms", 300);
+        const float wd     = body.value("wd", 0.01f);        // BUG3: decoupled weight decay
+        const int   maxst  = body.value("max_steps", 0);     // BUG1/BUG4: 0 = epoch-bound, >0 = hard cap
         std::string err;
-        const bool ok = ctx_server.train_start(jsonl, lora, epochs, lr, nctx, gap, err);
+        const bool ok = ctx_server.train_start(jsonl, lora, epochs, lr, nctx, gap, wd, maxst, err);
         auto res = std::make_unique<server_http_res>();
         res->status = ok ? 200 : 400;
         res->data = ok ? ctx_server.train_status().dump() : safe_json_to_str(json{{"error", err}});

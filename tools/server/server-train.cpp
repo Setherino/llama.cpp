@@ -9,9 +9,12 @@
 #include "llama-adapter.h"
 #include "ggml.h"
 
+#include <algorithm>
 #include <cmath>
 #include <cstring>
 #include <fstream>
+#include <numeric>
+#include <random>
 
 #define TRN_INF(fmt, ...) LOG_INF("train %12.*s: " fmt, 12, __func__, __VA_ARGS__)
 #define TRN_WRN(fmt, ...) LOG_WRN("train %12.*s: " fmt, 12, __func__, __VA_ARGS__)
@@ -40,12 +43,9 @@ server_trainer::~server_trainer() {
 
 bool server_trainer::request_start(const std::string & jsonl_path,
                                    const std::string & lora_init_path,
-                                   int epochs, float lr_value, int n_ctx, int gap_ms, std::string & err) {
+                                   int epochs, float lr_value, int n_ctx, int gap_ms,
+                                   float wd_value, int max_steps_value, std::string & err) {
     std::lock_guard<std::mutex> lock(mtx);
-    if (state == TRAIN_RUNNING || pending_start) {
-        err = "a training run is already active";
-        return false;
-    }
     if (jsonl_path.empty()) {
         err = "jsonl_path is required";
         return false;
@@ -54,6 +54,11 @@ bool server_trainer::request_start(const std::string & jsonl_path,
         err = "lora_init_path (initial adapter) is required";
         return false;
     }
+    // BUG2: a start request must ALWAYS be accepted, never hard-400 because a run is
+    // active or a prior run left a stale terminal state. maybe_step() consumes
+    // pending_start by tearing down any existing run first (see do_start), so this
+    // simply queues a fresh run that preempts/replaces whatever is there. This is
+    // what lets the cook loop re-arm every round without a manual /train/stop.
     pending_start = true;
     pending_stop  = false;
     // M7.4: reflect the pending run in the published state IMMEDIATELY (under this
@@ -64,12 +69,15 @@ bool server_trainer::request_start(const std::string & jsonl_path,
     st_step       = 0;
     st_loss       = 0.0;
     st_lora_b_l2  = 0.0;
+    st_epoch      = 0;
     req_jsonl     = jsonl_path;
     req_lora_init = lora_init_path;
     req_epochs    = epochs   > 0 ? epochs   : 2;
-    req_lr        = lr_value > 0 ? lr_value : 1e-4f;
+    req_lr        = lr_value > 0 ? lr_value : 3e-5f;
     req_n_ctx     = n_ctx    > 0 ? n_ctx    : 512;
     req_step_gap  = gap_ms  >= 0 ? gap_ms   : 300;
+    req_wd        = wd_value >= 0 ? wd_value : 0.01f;
+    req_max_steps = max_steps_value > 0 ? max_steps_value : 0;
     message       = "start requested";
     return true;
 }
@@ -105,9 +113,10 @@ bool server_trainer::wants_tick() const {
 nlohmann::json server_trainer::status_json() const {
     std::lock_guard<std::mutex> lock(mtx);
     const char * s =
-        state == TRAIN_RUNNING ? "running" :
-        state == TRAIN_DONE    ? "done"    :
-        state == TRAIN_ERROR   ? "error"   : "idle";
+        state == TRAIN_RUNNING  ? "running"  :
+        state == TRAIN_DONE     ? "done"     :
+        state == TRAIN_ERROR    ? "error"    :
+        state == TRAIN_DIVERGED ? "diverged" : "idle";
     return nlohmann::json{
         {"state",      s},
         {"epoch",      st_epoch},
@@ -115,6 +124,7 @@ nlohmann::json server_trainer::status_json() const {
         {"step",       st_step},
         {"window",     step_in_epoch},
         {"n_windows",  n_windows},
+        {"max_steps",  max_steps},
         {"loss",       st_loss},
         {"lora_b_l2",  st_lora_b_l2},
         {"lr",         st_lr},
@@ -139,14 +149,20 @@ void server_trainer::set_state(train_state s, const std::string & msg) {
 void server_trainer::maybe_step(bool serving_busy) {
     // 1) consume pending control requests (brief lock, no compute under lock)
     bool do_start = false, do_stop = false, do_save_now = false;
-    std::string start_jsonl, start_lora; int start_epochs = 2; float start_lr = 1e-4f; int start_ctx = 512; int start_gap = 300;
+    std::string start_jsonl, start_lora; int start_epochs = 2; float start_lr = 3e-5f; int start_ctx = 512; int start_gap = 300;
+    float start_wd = 0.01f; int start_max_steps = 0;
     std::string save_path;
     {
         std::lock_guard<std::mutex> lock(mtx);
         if (pending_start) {
             do_start = true; pending_start = false;
+            // BUG2: a fresh start supersedes any queued stop for the OLD run — the
+            // teardown in do_start already discards it, so don't let pending_stop
+            // immediately kill the NEW run we're about to set up.
+            pending_stop = false;
             start_jsonl = req_jsonl; start_lora = req_lora_init;
             start_epochs = req_epochs; start_lr = req_lr; start_ctx = req_n_ctx; start_gap = req_step_gap;
+            start_wd = req_wd; start_max_steps = req_max_steps;
         }
         if (pending_stop) { do_stop = true; pending_stop = false; }
         if (pending_save) { do_save_now = true; pending_save = false; save_path = req_save_path; }
@@ -154,8 +170,12 @@ void server_trainer::maybe_step(bool serving_busy) {
 
     if (do_start) {
         step_gap_ms = start_gap;
+        // BUG2: preempt/replace whatever run is currently loaded (running, done,
+        // errored, or diverged) by freeing its context/adapter/dataset first, so a
+        // re-entrant /train/start always begins from a clean slate instead of 400ing.
+        teardown_run();
         std::string err;
-        if (!setup_run(start_jsonl, start_lora, start_epochs, start_lr, start_ctx, err)) {
+        if (!setup_run(start_jsonl, start_lora, start_epochs, start_lr, start_ctx, start_wd, start_max_steps, err)) {
             TRN_ERR("setup failed: %s\n", err.c_str());
             set_state(TRAIN_ERROR, "setup failed: " + err);
             teardown_run();
@@ -196,8 +216,15 @@ void server_trainer::maybe_step(bool serving_busy) {
 }
 
 bool server_trainer::setup_run(const std::string & jsonl_path, const std::string & lora_init_path,
-                               int epochs, float lr_value, int n_ctx, std::string & err) {
+                               int epochs, float lr_value, int n_ctx, float wd_value, int max_steps_value,
+                               std::string & err) {
     // build a training-safe context on the SAME model (one weight copy).
+    // ROBUSTNESS: the KV cache pads n_ctx up to a multiple of 256, but opt_init asserts
+    // (padded) n_ctx_train % n_batch == 0 with n_batch == this un-padded value. An odd
+    // n_ctx (e.g. 192 -> padded 256) trips that GGML_ASSERT and ABORTS the whole process
+    // (killing serving too). Round up to a multiple of 256 so any requested n_ctx is safe.
+    n_ctx = ((n_ctx + 255) / 256) * 256;
+    if (n_ctx < 256) n_ctx = 256;
     n_ctx_train = n_ctx;
     llama_context_params cparams = common_context_params_to_llama(base_params);
     cparams.n_ctx           = n_ctx_train;
@@ -225,9 +252,15 @@ bool server_trainer::setup_run(const std::string & jsonl_path, const std::string
         llama_set_adapters_lora(ctx_train, ads, 1, scales);
     }
 
-    // learning-rate schedule
+    // learning-rate schedule + decoupled weight decay.
+    // BUG3: default lr dropped from 1e-4 -> 3e-5 and wd 0 -> 0.01. The 2-day run
+    // diverged (loss 0.7->5.13, lora_b_l2 growing ~0.09/step to 1617) — the classic
+    // signature of too-hot a step on tiny single-window batches with nothing pulling
+    // the weights back. A calmer lr + a small decay + the divergence guard below make
+    // the objective actually settle instead of walking off.
     lr = lr_opt{};
     lr.lr0    = lr_value;
+    lr.wd     = wd_value;
     lr.epochs = (unsigned) epochs;
     lr.init();
 
@@ -248,6 +281,22 @@ bool server_trainer::setup_run(const std::string & jsonl_path, const std::string
     if (n_windows < 1) { err = "dataset produced no training windows"; return false; }
     result = ggml_opt_result_init();
 
+    // BUG1/BUG4: cap the run length. Without a cap, "1 epoch" over the 80B corpus was
+    // ~21k windows (stride n_ctx/2 over 2.7M tokens) => ~58h at ~10s/step, so it never
+    // reached the terminal check in 2 days. max_steps bounds the whole run; the shuffle
+    // below keeps a capped subsample representative of the full corpus.
+    max_steps = max_steps_value;
+
+    // BUG3: shuffle visit order per epoch so training is proper SGD over the corpus
+    // rather than one deterministic front-to-back sweep (which, combined with reporting
+    // per-window loss, made the "loss curve" track corpus position instead of learning).
+    window_order.resize(n_windows);
+    std::iota(window_order.begin(), window_order.end(), (int64_t) 0);
+    {
+        std::mt19937 rng(1234);
+        std::shuffle(window_order.begin(), window_order.end(), rng);
+    }
+
     step_in_epoch = 0;
     lr.epoch = 0;
 
@@ -262,13 +311,22 @@ bool server_trainer::setup_run(const std::string & jsonl_path, const std::string
 
 void server_trainer::do_step() {
     lr.epoch = st_epoch; // used by common_opt_lr_pars via get_opt_pars_ud
-    const int64_t idata = step_in_epoch;
+    // BUG3: step over a shuffled permutation of the windows, not a raw sequential sweep.
+    const int64_t idata = window_order[step_in_epoch];
 
     ggml_opt_result_reset(result); // per-step loss
     llama_opt_epoch_single(ctx_train, dataset, result, idata);
 
     double loss = 0.0, unc = 0.0;
     ggml_opt_result_loss(result, &loss, &unc);
+
+    const double l2 = compute_lora_b_l2();
+
+    // BUG3: divergence guard. If the objective is blowing up (non-finite loss, or the
+    // adapter L2 racing past a sane magnitude) abort the run instead of grinding on for
+    // days accumulating a useless, ever-growing adapter. This is the safety net behind
+    // the calmer lr/wd; a healthy LoRA settles well under divergence_l2.
+    bool diverged = !std::isfinite(loss) || l2 > divergence_l2;
 
     step_in_epoch++;
     long   step_now  = 0;
@@ -278,9 +336,12 @@ void server_trainer::do_step() {
         step_in_epoch = 0;
         ep_now++;
         if (ep_now >= (unsigned) lr.epochs) { finished = true; }
+        if (!finished) {
+            // reshuffle so the next epoch visits windows in a new order
+            std::mt19937 rng(1234 + ep_now);
+            std::shuffle(window_order.begin(), window_order.end(), rng);
+        }
     }
-
-    const double l2 = compute_lora_b_l2();
 
     {
         std::lock_guard<std::mutex> lock(mtx);
@@ -290,13 +351,23 @@ void server_trainer::do_step() {
         st_lora_b_l2 = l2;
         st_epoch  = ep_now;
         st_lr     = lr.get_lr();
-        if (finished) {
+        // BUG1/BUG4: honour the hard step cap regardless of epoch progress.
+        if (max_steps > 0 && st_step >= max_steps) { finished = true; }
+        if (diverged) {
+            state   = TRAIN_DIVERGED;
+            message = "diverged: aborted (loss=" + std::to_string(loss) +
+                      " lora_b_l2=" + std::to_string(l2) + ")";
+        } else if (finished) {
             state  = TRAIN_DONE;
             message = "completed";
         }
     }
 
-    if (finished) {
+    if (diverged) {
+        active.store(false, std::memory_order_relaxed);
+        TRN_WRN("training DIVERGED at step %ld: loss=%.6f lora_b_l2=%.6f (threshold %.1f) — aborting\n",
+                step_now, loss, l2, divergence_l2);
+    } else if (finished) {
         active.store(false, std::memory_order_relaxed);
         TRN_INF("training complete after %ld steps, final loss=%.6f lora_b_l2=%.6f\n",
                 step_now, loss, l2);
@@ -380,6 +451,7 @@ void server_trainer::teardown_run() {
     if (adapter) { llama_adapter_lora_free(adapter); adapter = nullptr; }
     if (ctx_train) { llama_free(ctx_train); ctx_train = nullptr; }
     tokens.clear();
+    window_order.clear();
     n_windows = 0;
     step_in_epoch = 0;
     active.store(false, std::memory_order_relaxed);

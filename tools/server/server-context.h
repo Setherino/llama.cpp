@@ -105,6 +105,7 @@ struct server_context {
     bool train_start(const std::string & jsonl_path,
                      const std::string & lora_init_path,
                      int epochs, float lr, int n_ctx_train, int step_gap_ms,
+                     float wd, int max_steps,
                      std::string & err);
     void train_stop();
     bool train_save(const std::string & path, std::string & err);

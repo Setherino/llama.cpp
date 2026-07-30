@@ -4051,9 +4051,10 @@ llama_context * server_context::get_llama_context() const {
 bool server_context::train_start(const std::string & jsonl_path,
                                  const std::string & lora_init_path,
                                  int epochs, float lr, int n_ctx_train, int step_gap_ms,
+                                 float wd, int max_steps,
                                  std::string & err) {
     if (!impl->trainer) { err = "trainer unavailable"; return false; }
-    return impl->trainer->request_start(jsonl_path, lora_init_path, epochs, lr, n_ctx_train, step_gap_ms, err);
+    return impl->trainer->request_start(jsonl_path, lora_init_path, epochs, lr, n_ctx_train, step_gap_ms, wd, max_steps, err);
 }
 
 void server_context::train_stop() {
