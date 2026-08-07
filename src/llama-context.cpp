@@ -3337,6 +3337,10 @@ void llama_context::opt_epoch_iter(
     const uint32_t n_ctx    = llama_model_n_ctx_train(&model);
     const uint32_t n_batch  = std::min(this->n_batch(),  n_ctx);
     const uint32_t n_ubatch = std::min(this->n_ubatch(), n_batch);
+    if (getenv("LLAMA_OPT_STEP_TIMING")) {
+        static bool _once=false;
+        if(!_once){_once=true; fprintf(stderr,"OPT_CFG n_ctx=%u n_batch=%u n_ubatch=%u cp_nbatch=%u cp_nubatch=%u\n", n_ctx,n_batch,n_ubatch,cparams.n_batch,cparams.n_ubatch);}
+    }
 
     memory->clear(true);
 
@@ -3386,6 +3390,8 @@ void llama_context::opt_epoch_iter(
                 break;
             }
 
+            const bool _tt = getenv("LLAMA_OPT_STEP_TIMING") != nullptr;
+            int64_t _t0 = _tt ? ggml_time_us() : 0;
             auto * res = gf_res_prev.get();
 
             const auto gparams = graph_params(res, ubatch, mctx.get(), ctx_type_to_graph_type(cparams.ctx_type));
@@ -3393,6 +3399,7 @@ void llama_context::opt_epoch_iter(
             res->reset();
 
             auto * gf = model.build_graph(gparams);
+            int64_t _t1 = _tt ? ggml_time_us() : 0;
 
             struct ggml_context * ctx_compute_opt;
             {
@@ -3405,8 +3412,10 @@ void llama_context::opt_epoch_iter(
                 };
                 ctx_compute_opt = ggml_init(params);
             }
+            int64_t _t2 = _tt ? ggml_time_us() : 0;
             ggml_opt_prepare_alloc(opt_ctx, ctx_compute_opt, gf, res->get_inp_tokens(), res->get_logits());
             ggml_opt_alloc(opt_ctx, train);
+            int64_t _t3 = _tt ? ggml_time_us() : 0;
 
             res->set_inputs(&ubatch);
             {
@@ -3420,11 +3429,18 @@ void llama_context::opt_epoch_iter(
                     ggml_backend_tensor_set(labels, &onef, (pos_ubatch*labels->ne[0] + labels_sparse[ilabel])*sizeof(float), sizeof(float));
                 }
             }
+            int64_t _t4 = _tt ? ggml_time_us() : 0;
             ggml_opt_eval(opt_ctx, result);
+            int64_t _t5 = _tt ? ggml_time_us() : 0;
             if (callback) {
                 callback(train, opt_ctx, dataset, result, idata_in_loop + (pos_ctx + pos_batch)/n_ubatch + 1, ndata_in_loop, t_loop_start);
             }
             ggml_free(ctx_compute_opt);
+            if (_tt) {
+                int64_t _t6 = ggml_time_us();
+                fprintf(stderr, "OPT_STEP_TIMING ntok=%d build_graph=%.1fms init_ctx=%.1fms opt_alloc=%.1fms setinp+labels=%.1fms eval=%.1fms free=%.1fms\n",
+                    (int) ubatch.n_tokens, (_t1-_t0)/1e3,(_t2-_t1)/1e3,(_t3-_t2)/1e3,(_t4-_t3)/1e3,(_t5-_t4)/1e3,(_t6-_t5)/1e3);
+            }
 
             pos_batch += ubatch.n_tokens;
         } while (mctx->next());

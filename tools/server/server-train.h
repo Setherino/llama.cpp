@@ -118,7 +118,7 @@ private:
     // BUG3: divergence guard. Abort -> state=diverged if loss is non-finite or the
     // adapter's lora_b L2 blows past this magnitude (a healthy LoRA settles in the
     // single/low-double digits; linear runaway to hundreds/thousands means broken).
-    double divergence_l2 = 100.0;
+    double divergence_l2 = 250.0;
 
     // active is read by is_active() on the main loop only, but also flipped there.
     std::atomic<bool> active{false};

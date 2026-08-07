@@ -1,3 +1,26 @@
+> ## EdgeScale / Bin Krakan fork — in-process LoRA training for MoE & hybrid (SSM) models
+>
+> This is a fork of [llama.cpp](https://github.com/ggml-org/llama.cpp). The custom work lives on
+> branch [`moe-servetrain`](../../tree/moe-servetrain) (this default branch); **`master` mirrors
+> upstream and has none of it.**
+>
+> **What's added:**
+> - **MoE LoRA-training backward** — `MUL_MAT_ID` backward + new `OUT_PROD_ID` / `MUL_MAT_ID_BACK`
+>   ops (CPU + HIP/ROCm), so a LoRA can train on a routed-expert (MoE) base entirely inside ggml.
+> - **Hybrid / `qwen3next` backward** — backward passes for the gated-delta-net / SSM path
+>   (`SSM_CONV`, `SOLVE_TRI` + upper-triangular forward, and `cumsum`/`tri`/`l2_norm`/`sigmoid`/
+>   `sub`/`div`/`diag`/`fill`/`clamp`), making the linear-attention layers differentiable for training.
+> - **Single-process serve + train** — `tools/server/server-train.*`: one server holds **one** weight
+>   copy and both serves inference **and** trains a LoRA off it, exposing `/train/{start,status,stop,
+>   save}`, with per-request LoRA-scale evaluation and default-scale promotion (no reload, no second
+>   model copy). Includes an `epoch`/`max_steps` bound, shuffled visit order, weight decay, and a
+>   divergence guard.
+>
+> Clean, upstreamable MoE-backward core: branch
+> [`moe-backward-lora-training`](../../tree/moe-backward-lora-training).
+>
+> ---
+
 # llama.cpp
 
 ![llama](https://raw.githubusercontent.com/ggml-org/llama.brand/refs/heads/master/cover/llama-cpp/cover-llama-cpp-dark.svg)
