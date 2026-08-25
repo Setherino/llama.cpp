@@ -37,6 +37,38 @@ class PartialLoraTensor:
 
 
 # magic to support tensor shape modifications and splitting
+def _fuse_gpt_oss_expert_lora(lora_model):
+    """gpt-oss stores MoE experts FUSED in GGUF (ffn_{down,gate,up}_exps), but PEFT/Unsloth
+    adapters store them PER-EXPERT (mlp.experts.{down_projs,gate_up_projs}.{E}.lora_{A,B}).
+    Stack the per-expert A/B into the fused singular projections, splitting the interleaved
+    gate_up into gate/up (shared A, B[::2]=gate, B[1::2]=up). No-op for non-gpt-oss adapters."""
+    import re
+    import torch
+    RE = re.compile(r"^(?P<pre>.*)\.mlp\.experts\.(?P<proj>down_projs|gate_up_projs)\.(?P<e>\d+)\.lora_(?P<ab>[AB])\.weight$")
+    groups: dict = {}
+    out: dict = {}
+    for name, t in lora_model.items():
+        m = RE.match(name)
+        if not m:
+            out[name] = t
+            continue
+        groups.setdefault((m["pre"], m["proj"], m["ab"]), {})[int(m["e"])] = t
+    if not groups:
+        return lora_model
+    for (pre, proj, ab), ex in groups.items():
+        ne = max(ex) + 1
+        stk = torch.stack([ex[e] for e in range(ne)], 0).contiguous()
+        if proj == "down_projs":
+            out[f"{pre}.mlp.experts.down_proj.lora_{ab}.weight"] = stk
+        elif ab == "A":
+            out[f"{pre}.mlp.experts.gate_proj.lora_A.weight"] = stk
+            out[f"{pre}.mlp.experts.up_proj.lora_A.weight"] = stk.clone()
+        else:
+            out[f"{pre}.mlp.experts.gate_proj.lora_B.weight"] = stk[:, 0::2, :].contiguous()
+            out[f"{pre}.mlp.experts.up_proj.lora_B.weight"] = stk[:, 1::2, :].contiguous()
+    return out
+
+
 class LoraTorchTensor:
     _lora_A: Tensor  # (n_rank, row_size)
     _lora_B: Tensor  # (col_size, n_rank)
@@ -172,7 +204,7 @@ class LoraTorchTensor:
             # TODO: support higher dimensional A shapes bigger than 1
             assert all(dim == 1 for dim in self._lora_A.shape[:-2])
             return LoraTorchTensor(self._lora_A, self._lora_B.permute(*dims))
-        if len(shape) == 2 and dims[-1] == -2 and dims[-2] == -1:
+        if dims[-1] == -2 and dims[-2] == -1 and all(d == i - len(shape) for i, d in enumerate(dims[:-2])):
             return LoraTorchTensor(self._lora_B.permute(*dims), self._lora_A.permute(*dims))
         else:
             # TODO: compose the above two
@@ -457,7 +489,7 @@ if __name__ == '__main__':
             def get_tensors(self) -> Iterator[tuple[str, Tensor]]:
                 tensor_map: dict[str, PartialLoraTensor] = {}
 
-                for name, tensor in lora_model.items():
+                for name, tensor in _fuse_gpt_oss_expert_lora(lora_model).items():
                     if self.lazy:
                         tensor = LazyTorchTensor.from_eager(tensor)
                     base_name = get_base_tensor_name(name)
@@ -499,6 +531,18 @@ if __name__ == '__main__':
                     yield (name, cast(torch.Tensor, LoraTorchTensor(tensor.A, tensor.B)))
 
             def modify_tensors(self, data_torch: Tensor, name: str, bid: int | None) -> Iterable[tuple[str, Tensor]]:
+                # gpt-oss fused-expert LoRA: adapter B@A is already in GGUF [out,in] orientation and
+                # gate/up are pre-split, so emit ffn_*_exps.lora_a/lora_b directly (the base's
+                # transpose/split is for weights and would double-flip the LoRA).
+                if "mlp.experts." in name and any(pp in name for pp in ("down_proj", "gate_proj", "up_proj")):
+                    try:
+                        gname = self.map_tensor_name(name)
+                    except Exception:
+                        gname = self.map_tensor_name(name.removesuffix(".weight"))
+                    lora_a, lora_b = data_torch.get_lora_A_B()
+                    yield (gname + ".lora_a", lora_a)
+                    yield (gname + ".lora_b", lora_b)
+                    return
                 dest = list(super().modify_tensors(data_torch, name, bid))
                 # some archs may have the same tensor for lm_head and output (tie word embeddings)
                 # in this case, adapters targeting lm_head will fail when using llama-export-lora
